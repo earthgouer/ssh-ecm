@@ -14,7 +14,9 @@ SF_DOWN="$(mktemp)"
 SF_JUMP="$(mktemp)"
 SF_DIR="$(mktemp -d)"
 SF_OUT="$(mktemp -d)"
-trap 'rm -f "$OUT" "$SF_LOCAL" "$SF_DOWN" "$SF_JUMP"; rm -rf "$SF_DIR" "$SF_OUT"' EXIT
+SF_BATCH="$(mktemp)"
+SF_INT="$(mktemp)"
+trap 'rm -f "$OUT" "$SF_LOCAL" "$SF_DOWN" "$SF_JUMP" "$SF_BATCH" "$SF_INT"; rm -rf "$SF_DIR" "$SF_OUT"' EXIT
 
 pass() { PASS=$((PASS + 1)); printf '  PASS  %s\n' "$1"; }
 fail() {
@@ -103,6 +105,22 @@ else
   printf '递归下载内容不一致\n' >"$OUT"
   fail "递归下载内容一致"
 fi
+
+echo "== 交互式 SFTP =="
+expect_out  "交互式 sftp pwd 输出远端目录"        "/root"          bash -c "printf 'pwd\\nexit\\n' | ssh-ecm sftp web1"
+printf 'put %s /tmp/ecm-int.txt\nget /tmp/ecm-int.txt %s\nls /tmp\nrm /tmp/ecm-int.txt\nexit\n' "$SF_LOCAL" "$SF_INT" >"$SF_BATCH"
+if ssh-ecm sftp web1 <"$SF_BATCH" >"$OUT" 2>&1 && grep -qF "B/s" "$OUT" && grep -qF "ecm-int.txt" "$OUT"; then
+  pass "交互式 put/get 带速率、ls 可见文件"
+else
+  fail "交互式 put/get 带速率、ls 可见文件"
+fi
+if cmp -s "$SF_LOCAL" "$SF_INT"; then
+  pass "交互式 get 内容一致"
+else
+  printf '交互式下载内容不一致\n' >"$OUT"
+  fail "交互式 get 内容一致"
+fi
+expect_not_out "交互式 rm 已删除远端文件"          "ecm-int.txt"    ssh-ecm ls web1 /tmp
 
 expect_fail "get 目录未加 -r 应报错"              ssh-ecm get web1 /tmp/ecm-verify-dir
 expect_fail "SFTP 命令不支持 -i"                  ssh-ecm ls web1 /tmp -i

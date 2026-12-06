@@ -11,6 +11,9 @@ import (
 
 	"github.com/pkg/sftp"
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
+
+	"github.com/ecm/ssh-ecm/internal/progress"
 )
 
 func newLsCmd() *cobra.Command {
@@ -130,12 +133,16 @@ func withSFTP(target string, fn func(*sftp.Client) error) error {
 }
 
 func sftpLs(c *sftp.Client, remote string, long bool) error {
+	return sftpLsTo(os.Stdout, c, remote, long)
+}
+
+func sftpLsTo(w io.Writer, c *sftp.Client, remote string, long bool) error {
 	info, err := c.Stat(remote)
 	if err != nil {
 		return fmt.Errorf("读取远端 %s 失败：%w", remote, err)
 	}
 	if !info.IsDir() {
-		printFileInfo(os.Stdout, info, long)
+		printFileInfo(w, info, long)
 		return nil
 	}
 
@@ -145,9 +152,15 @@ func sftpLs(c *sftp.Client, remote string, long bool) error {
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 	for _, e := range entries {
-		printFileInfo(os.Stdout, e, long)
+		printFileInfo(w, e, long)
 	}
 	return nil
+}
+
+// newMeter 把传输进度写到 stderr：不干扰 ls 结果和管道输出，
+// 终端里原地刷新，重定向时只落一行摘要。
+func newMeter(label string, total int64) *progress.Meter {
+	return progress.New(os.Stderr, label, total, term.IsTerminal(int(os.Stderr.Fd())))
 }
 
 func printFileInfo(w io.Writer, info os.FileInfo, long bool) {
@@ -190,7 +203,7 @@ func sftpGet(c *sftp.Client, remote, local string, recursive bool) error {
 	if st, err := os.Stat(local); err == nil && st.IsDir() {
 		local = filepath.Join(local, filepath.Base(filepath.FromSlash(cleanRemote)))
 	}
-	return getFile(c, remote, local, info.Mode().Perm())
+	return getFile(c, remote, local, info.Mode().Perm(), info.Size())
 }
 
 func getDir(c *sftp.Client, remote, local string) error {
@@ -209,11 +222,11 @@ func getDir(c *sftp.Client, remote, local string) error {
 			}
 			return os.MkdirAll(dst, mode)
 		}
-		return getFile(c, p, dst, info.Mode().Perm())
+		return getFile(c, p, dst, info.Mode().Perm(), info.Size())
 	})
 }
 
-func getFile(c *sftp.Client, remote, local string, mode os.FileMode) error {
+func getFile(c *sftp.Client, remote, local string, mode os.FileMode, size int64) error {
 	r, err := c.Open(remote)
 	if err != nil {
 		return fmt.Errorf("打开远端 %s 失败：%w", remote, err)
@@ -232,13 +245,17 @@ func getFile(c *sftp.Client, remote, local string, mode os.FileMode) error {
 	if err != nil {
 		return fmt.Errorf("创建本地文件 %s 失败：%w", local, err)
 	}
-	if _, err := io.Copy(w, r); err != nil {
+	m := newMeter("下载 "+remote, size)
+	if _, err := io.Copy(w, io.TeeReader(r, m)); err != nil {
+		m.Abort()
 		w.Close()
 		return fmt.Errorf("写入本地文件 %s 失败：%w", local, err)
 	}
 	if err := w.Close(); err != nil {
+		m.Abort()
 		return fmt.Errorf("关闭本地文件 %s 失败：%w", local, err)
 	}
+	m.Finish()
 	_ = os.Chmod(local, mode)
 	return nil
 }
@@ -268,7 +285,7 @@ func sftpPut(c *sftp.Client, local, remote string, recursive bool) error {
 	if st, err := c.Stat(remote); err == nil && st.IsDir() {
 		remote = path.Join(remote, filepath.Base(cleanLocal))
 	}
-	return putFile(c, local, remote, info.Mode().Perm())
+	return putFile(c, local, remote, info.Mode().Perm(), info.Size())
 }
 
 func putDir(c *sftp.Client, local, remote string) error {
@@ -292,11 +309,11 @@ func putDir(c *sftp.Client, local, remote string) error {
 			_ = c.Chmod(dst, info.Mode().Perm())
 			return nil
 		}
-		return putFile(c, p, dst, info.Mode().Perm())
+		return putFile(c, p, dst, info.Mode().Perm(), info.Size())
 	})
 }
 
-func putFile(c *sftp.Client, local, remote string, mode os.FileMode) error {
+func putFile(c *sftp.Client, local, remote string, mode os.FileMode, size int64) error {
 	r, err := os.Open(local)
 	if err != nil {
 		return fmt.Errorf("打开本地 %s 失败：%w", local, err)
@@ -313,13 +330,17 @@ func putFile(c *sftp.Client, local, remote string, mode os.FileMode) error {
 	if err != nil {
 		return fmt.Errorf("创建远端文件 %s 失败：%w", remote, err)
 	}
-	if _, err := io.Copy(w, r); err != nil {
+	m := newMeter("上传 "+local, size)
+	if _, err := io.Copy(w, io.TeeReader(r, m)); err != nil {
+		m.Abort()
 		w.Close()
 		return fmt.Errorf("上传 %s 失败：%w", remote, err)
 	}
 	if err := w.Close(); err != nil {
+		m.Abort()
 		return fmt.Errorf("关闭远端文件 %s 失败：%w", remote, err)
 	}
+	m.Finish()
 	if mode != 0 {
 		_ = c.Chmod(remote, mode)
 	}

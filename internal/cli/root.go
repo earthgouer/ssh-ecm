@@ -58,6 +58,7 @@ func NewRootCmd() *cobra.Command {
   ssh-ecm get web1 /tmp/a ./a  通过 SFTP 下载文件
   ssh-ecm put web1 ./a /tmp/a  通过 SFTP 上传文件
   ssh-ecm rm web1 /tmp/a       通过 SFTP 删除远端文件
+  ssh-ecm sftp web1            进入交互式 SFTP 会话（ls/cd/get/put，带速率）
   ssh-ecm edit                 编辑 servers.csv
   ssh-ecm completion bash      输出 bash 补全脚本
   ssh-ecm version              打印版本信息`,
@@ -98,6 +99,7 @@ func NewRootCmd() *cobra.Command {
 		newGetCmd(),
 		newPutCmd(),
 		newRmCmd(),
+		newSftpCmd(),
 	)
 	return root
 }
