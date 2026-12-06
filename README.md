@@ -18,9 +18,12 @@
 - **密码不落盘**：token 只从环境变量读，root 密码仅在内存中流转，TOFU 指纹独立存放。
 - **配置严格可诊断**：未知字段直接报错并提示拼写，类型/重复键/端口/超时越界都带行号。
 - **连接链路完整**：直连或跳板、ECM 自动查询、远端 PTY、退出码透传。
-- **SFTP 好用**：ls/get/put/rm，递归、断点续传、实时速率；交互式会话支持 Tab 补全、历史与
-  reget/reput。
-- **可验证**：关键包 100% 单测覆盖，Docker e2e 覆盖直连/跳板/交互/续传。
+- **SFTP 好用**：ls/get/put/rm/sync，通配符、递归、断点续传、原子写入、重试、限速、
+  sha256 校验、并发分块、实时速率；交互式会话支持 Tab 补全与历史。
+- **可诊断**：`config validate`、`doctor`、`known-hosts` 管理，配置错误带行号与拼写建议。
+- **可运维**：审计 JSONL、会话录制（仅输出侧）、端口转发 `-L/-R/-D`、多级跳板、SSH 保活。
+- **可验证**：关键包（config/progress/audit）100% 单测覆盖，Docker e2e 覆盖直连/跳板/交互/续传/
+  同步/转发/审计。
 
 ## 目录
 
@@ -32,6 +35,9 @@
 - [Excel 使用流程](#excel-使用流程)
 - [常用命令](#常用命令)
 - [SFTP 文件传输](#sftp-文件传输)
+- [增量同步](#增量同步)
+- [端口转发](#端口转发)
+- [审计与录制](#审计与录制)
 - [补全](#补全)
 - [开发](#开发)
 - [安全约定](#安全约定)
@@ -64,6 +70,14 @@ make build                  # 同上（版本号自动取 git describe）
 ## config.yaml
 
 ```yaml
+version: 1                             # 配置格式版本，>1 会被拒绝
+
+ssh:
+  keepalive: 30s                      # SSH 保活，0 关闭
+
+audit:
+  path: ""                            # 审计 JSONL 路径，留空不记录
+
 api:
   url: https://ecm.example.com/api/v1   # 改成真实地址
   token_env: ECM_TOKEN                  # export ECM_TOKEN=...
@@ -79,6 +93,7 @@ jumps:
     user: myname
     key: ~/.ssh/id_rsa                  # 缺省用 ~/.ssh/id_rsa / id_ed25519 + ssh-agent
     password_env: BASTION_PASSWORD      # 跳板机只允许密码登录时用；不配则在终端提示输入
+    # jump: bastion2                    # 多级跳板：先经 bastion2，再到本机
 ```
 
 跳板机认证顺序：ssh-agent / `key` / `~/.ssh/id_{rsa,ed25519,ecdsa}` → 密码。密码只在公钥被拒、
@@ -201,6 +216,12 @@ ssh-ecm get -c web1 /tmp/a .    # SFTP：断点续传
 ssh-ecm put web1 ./a /tmp/a   # SFTP：上传文件
 ssh-ecm rm web1 /tmp/a        # SFTP：删除远端文件
 ssh-ecm sftp web1             # 交互式 SFTP（Tab 补全、断点续传、速率）
+ssh-ecm sync web1 ./dist /opt/app   # 增量同步目录（--delete 清理多余）
+ssh-ecm config validate       # 校验 config.yaml 与 servers.csv
+ssh-ecm doctor web1           # 环境自检（--connect 验证登录）
+ssh-ecm known-hosts list      # 查看/清理 TOFU 指纹
+ssh-ecm forward web1 -L 10022:127.0.0.1:22   # 端口转发（也支持 -R / -D）
+ssh-ecm web1 --record /tmp/session.cast      # 录制会话输出（不记录键盘）
 ssh-ecm edit                  # 编辑 servers.csv（$EDITOR，默认 vi）
 ssh-ecm completion bash       # 输出 bash 补全脚本
 ssh-ecm version               # 版本与编译信息
@@ -222,12 +243,18 @@ stdin/stdout 不是终端时（管道、脚本、CI）自动退化为编号输�
 ```bash
 ssh-ecm ls web1 /var/log                 # 列目录
 ssh-ecm ls -l web1 /var/log              # 长格式（权限/大小/时间）
+ssh-ecm ls --human --sort size web1 /var/log   # 人类可读大小、按大小排序（--reverse 反序）
+ssh-ecm ls web1 '/var/log/*.log'         # 通配符
 ssh-ecm get web1 /var/log/app.log ./     # 下载文件
 ssh-ecm get -r web1 /var/log/app ./logs  # 递归下载目录
 ssh-ecm get -c web1 /var/log/big.log ./  # 断点续传（本地已有部分）
+ssh-ecm get -n web1 '/var/log/*.log' ./  # 只打印计划，不下载
+ssh-ecm get --checksum --concurrency 4 --preserve web1 /data/big ./   # 校验+并发+保留 mtime
+ssh-ecm get --limit 5M web1 /data/big ./ # 限速下载
 ssh-ecm put web1 ./app.conf /etc/app.conf
 ssh-ecm put -c web1 ./big.iso /opt/big.iso  # 断点续传（远端已有部分）
 ssh-ecm put -r web1 ./dist /opt/app
+ssh-ecm put --retry 3 --atomic=false web1 ./a /tmp/a   # 失败重试、关闭原子写
 ssh-ecm rm web1 /tmp/a /tmp/b
 ssh-ecm rm -r web1 /tmp/dir
 ```
@@ -240,6 +267,11 @@ ssh-ecm rm -r web1 /tmp/dir
 - `-r` 用于目录；`rm -f` 忽略不存在的路径。
 - `-c/--resume` 断点续传：按本地/远端已有大小从断点继续；两边大小一致（且非空）时跳过，
   已有部分比完整文件还大时报错（避免把错误文件悄悄覆盖）。交互式里也可以用 `reget` / `reput`。
+- 上传默认**原子写**：先写 `.ssh-ecm-<pid>.part` 再重命名；`--atomic=false` 关闭。
+- `--checksum` 传完后比对 sha256（上传通过远端 `sha256sum`）；`--concurrency N` 对大文件分块并发
+  （与 `-c` 或 `--limit` 同时使用时自动退回串行）。
+- `--retry N` 失败后按 1s/2s/4s… 退避重试，重试时自动续传；`--preserve` 保留 mtime（没有短选项，
+  因为 `-p` 是全局端口参数）。
 - SFTP 命令不支持 `-i/--info`。
 
 ### 交互式会话
@@ -268,10 +300,49 @@ ssh-ecm sftp web1              # 进入交互式会话，提示符 sftp:/root>
 重定向或管道时只输出一行摘要（`下载 /var/log/a.log 完成：2.6 MiB，用时 1.2s（2.2 MiB/s）`）；
 `-r` 递归传输时每个文件一行。单独使用 `get/put` 命令同样会显示速率。
 
+## 增量同步
+
+```bash
+ssh-ecm sync web1 ./dist /opt/app              # 本地目录 → 远端
+ssh-ecm sync -n web1 ./dist /opt/app           # 预演
+ssh-ecm sync --delete web1 ./dist /opt/app     # 删除远端多余文件与空目录
+ssh-ecm sync --checksum --concurrency 4 web1 ./dist /opt/app
+```
+
+按 `size + mtime（1s 容差）` 判断增量，并顺手保留 mtime，否则第二次同步会认为所有文件都变了。
+只做本地 → 远端；需要反向请先用 `get -r` 拉回或直接 `put`。
+
+## 端口转发
+
+```bash
+ssh-ecm forward web1 -L 127.0.0.1:10022:127.0.0.1:22   # 本地 10022 → 目标机 22
+ssh-ecm forward web1 -L 8080:db.internal:3306 -D 1080  # 本地端口 + SOCKS5
+ssh-ecm forward web1 -R 0.0.0.0:9000:127.0.0.1:8080    # 远端监听 → 本地
+```
+
+- 链路与登录一致（支持跳板）；可同时给多个 `-L/-R/-D`，`Ctrl-C` 停止全部。
+- `-L/-D` 默认只绑 `127.0.0.1`，需要对外时显式写绑定地址；`-R` 默认 `0.0.0.0`，
+  受目标机 sshd `GatewayPorts` 限制。
+- SOCKS5 仅支持 CONNECT + 无认证；IPv6 目标暂不支持。
+
+## 审计与录制
+
+```yaml
+audit:
+  path: /var/log/ssh-ecm/audit.jsonl   # 留空关闭
+```
+
+- JSONL，文件 0600；记录 login/exec/ls/get/put/rm/sync/forward 的时间、目标、IP、端口、跳板、结果、
+  字节数与错误。**密码与 token 永不写入**。
+- 交互式登录加 `--record <file>` 输出 asciinema v2 cast：只记录服务端输出，不记录键盘输入，
+  避免把 `su` 密码写进录像。
+
 ## 补全
 
 ```bash
-source <(ssh-ecm completion bash)   # 加到 ~/.bashrc
+source <(ssh-ecm completion bash)   # ~/.bashrc
+source <(ssh-ecm completion zsh)    # ~/.zshrc
+ssh-ecm completion fish > ~/.config/fish/completions/ssh-ecm.fish
 ```
 
 `ssh-ecm <TAB>` 会列出 `servers.csv` 的全部别名（备注作为提示），每次按需重新读文件，
@@ -283,12 +354,13 @@ source <(ssh-ecm completion bash)   # 加到 ~/.bashrc
 make help          # 所有开发目标
 make test          # 单元测试
 make race          # 竞态检测
-make cover-gate    # internal/config 与 internal/progress 必须 100%
+make cover-gate    # internal/config、internal/progress、internal/audit 必须 100%
 make e2e           # 启动 Docker 测试环境并跑验证集
 make build         # 交叉编译 linux/amd64、linux/arm64
 ```
 
 - 目录结构、登录/传输时序、配置三层校验见 [docs/architecture.md](docs/architecture.md)。
+- 本次功能扩展的完整计划与取舍见 [docs/plan-feature-expansion.md](docs/plan-feature-expansion.md)。
 - 常见报错对照表见 [docs/troubleshooting.md](docs/troubleshooting.md)。
 - 开发约定与提交流程见 [CONTRIBUTING.md](CONTRIBUTING.md)，安全问题见 [SECURITY.md](SECURITY.md)。
 

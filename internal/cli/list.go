@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -14,7 +15,8 @@ import (
 )
 
 func newListCmd() *cobra.Command {
-	return &cobra.Command{
+	var asJSON bool
+	cmd := &cobra.Command{
 		Use:   "list",
 		Short: "列出 servers.csv 中的全部服务器",
 		Args:  cobra.NoArgs,
@@ -25,6 +27,22 @@ func newListCmd() *cobra.Command {
 			entries, err := config.LoadServers(config.ServersPath())
 			if err != nil {
 				return err
+			}
+			if asJSON {
+				rows := make([]map[string]any, 0, len(entries))
+				for _, e := range entries {
+					rows = append(rows, map[string]any{
+						"alias": e.Alias, "target": e.Target, "su": e.SuUser,
+						"jump": e.Jump, "no_jump": e.NoJump, "port": e.Port,
+						"note": e.Note, "tags": e.Tags,
+					})
+				}
+				b, err := json.MarshalIndent(rows, "", "  ")
+				if err != nil {
+					return err
+				}
+				fmt.Println(string(b))
+				return nil
 			}
 			if len(entries) == 0 {
 				fmt.Fprintf(os.Stderr, "提示：%s 里还没有服务器，执行 ssh-ecm edit 添加\n", config.ServersPath())
@@ -45,6 +63,8 @@ func newListCmd() *cobra.Command {
 			return tw.Flush()
 		},
 	}
+	cmd.Flags().BoolVar(&asJSON, "json", false, "输出 JSON（便于脚本处理）")
+	return cmd
 }
 
 func jumpColumn(e config.ServerEntry) string {

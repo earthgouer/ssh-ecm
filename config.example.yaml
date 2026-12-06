@@ -4,6 +4,17 @@
 # 字段名写错、类型不对、重复键、端口越界会在启动时直接报错（带行号），不会再静默忽略。
 # 服务器清单在 servers.csv，与这里分开维护。
 #
+# 配置格式版本；不写按 1 处理，大于 1 会拒绝加载。
+version: 1
+
+# SSH 保活间隔；0 关闭。
+ssh:
+  keepalive: 30s
+
+# 审计日志（JSONL）；path 留空表示不记录。
+audit:
+  path: ""
+
 # api 下除 url/token_env/timeout 外都是可选项：
 # 全部不写 = 内置默认（GET {url}/servers/{目标}，从常见字段名里自动取 ip/端口/root 密码）。
 
@@ -70,6 +81,7 @@ jumps:
     user: myname
     key: ~/.ssh/id_rsa   # 缺省用 ~/.ssh/id_rsa / id_ed25519 + ssh-agent
     password_env: BASTION_PASSWORD  # 跳板机只允许密码登录时用；不配则在终端提示输入（不回显）
+    # jump: bastion2              # 多级跳板：先经 bastion2，再到本机（需先定义 bastion2）
 
 # 说明：
 # 1) extract / info / success / error_message 里直接写表达式（例：meta.alias），不要加 ${}；

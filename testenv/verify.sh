@@ -19,7 +19,9 @@ SF_INT="$(mktemp)"
 RES_FULL="$(mktemp)"
 RES_PART="$(mktemp)"
 RES_DOWN="$(mktemp)"
-trap 'rm -f "$OUT" "$SF_LOCAL" "$SF_DOWN" "$SF_JUMP" "$SF_BATCH" "$SF_INT" "$RES_FULL" "$RES_PART" "$RES_DOWN"; rm -rf "$SF_DIR" "$SF_OUT"' EXIT
+SYNC_DIR="$(mktemp -d)"
+FWD_LOG="$(mktemp)"
+trap 'rm -f "$OUT" "$SF_LOCAL" "$SF_DOWN" "$SF_JUMP" "$SF_BATCH" "$SF_INT" "$RES_FULL" "$RES_PART" "$RES_DOWN" "$FWD_LOG"; rm -rf "$SF_DIR" "$SF_OUT" "$SYNC_DIR"' EXIT
 
 pass() { PASS=$((PASS + 1)); printf '  PASS  %s\n' "$1"; }
 fail() {
@@ -160,6 +162,116 @@ else
   fail "交互式 reget 内容一致"
 fi
 ssh-ecm rm -f web1 /tmp/ecm-resume.bin >/dev/null 2>&1 || true
+
+echo "== 配置与诊断 =="
+rm -f /tmp/ssh-ecm-audit.jsonl
+expect_out  "config validate 通过"                "校验通过"        ssh-ecm config validate
+expect_out  "config validate JSON"                "\"servers\""     ssh-ecm config validate --json
+expect_out  "doctor 自检通过"                     "doctor 通过"    ssh-ecm doctor web1
+expect_out  "doctor --connect 验证登录链路"        "SSH 连通性"      ssh-ecm doctor web1 --connect
+expect_out  "list --json"                        "\"alias\""       ssh-ecm list --json
+expect_out  "known-hosts 列出目标指纹"             "172.28.0.10"     ssh-ecm known-hosts list
+printf '10.99.99.99 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOWkZ0kZ0kZ0kZ0kZ0kZ0kZ0kZ0kZ0kZ0kZ0kZ0\n' >>"$SSH_ECM_CONFIG_DIR/known_hosts"
+expect_out  "known-hosts rm"                      "已删除"          ssh-ecm known-hosts rm 10.99.99.99
+expect_not_out "known-hosts 已移除"                "10.99.99.99"     ssh-ecm known-hosts list
+
+echo "== 通配符与预演 =="
+printf 'g1\n' >"$SF_DIR/ecm-g1.txt"
+printf 'g2\n' >"$SF_DIR/ecm-g2.txt"
+ssh-ecm put web1 "$SF_DIR/ecm-g1.txt" /tmp/ecm-g1.txt >/dev/null 2>&1
+ssh-ecm put web1 "$SF_DIR/ecm-g2.txt" /tmp/ecm-g2.txt >/dev/null 2>&1
+expect_out  "ls 通配符"                           "ecm-g2.txt"      ssh-ecm ls web1 '/tmp/ecm-g*.txt'
+expect_out  "get --dry-run 只打印计划"             "将下载"          ssh-ecm get -n web1 '/tmp/ecm-g*.txt' "$SF_OUT"
+expect_ok   "get 通配符批量下载"                   ssh-ecm get web1 '/tmp/ecm-g*.txt' "$SF_OUT"
+if cmp -s "$SF_DIR/ecm-g1.txt" "$SF_OUT/ecm-g1.txt"; then
+  pass "通配符下载内容一致"
+else
+  printf '通配符下载内容不一致\n' >"$OUT"
+  fail "通配符下载内容一致"
+fi
+expect_out  "rm --dry-run 只打印计划"              "将删除"          ssh-ecm rm -n web1 '/tmp/ecm-g*.txt'
+expect_ok   "rm 通配符删除"                        ssh-ecm rm -f web1 '/tmp/ecm-g*.txt'
+expect_not_out "通配符文件已删除"                  "ecm-g1.txt"      ssh-ecm ls web1 /tmp
+
+echo "== 原子/校验/并发/限速 =="
+head -c 524288 /dev/urandom >"$RES_FULL"
+ssh-ecm rm -f web1 /tmp/ecm-fast.bin >/dev/null 2>&1 || true
+expect_ok   "原子上传 + 校验 + 并发"                ssh-ecm put --checksum --concurrency 4 web1 "$RES_FULL" /tmp/ecm-fast.bin
+expect_ok   "并发下载 + 校验 + 保留 mtime"          ssh-ecm get --checksum --concurrency 4 --preserve web1 /tmp/ecm-fast.bin "$RES_PART"
+if cmp -s "$RES_FULL" "$RES_PART"; then
+  pass "并发传输内容一致"
+else
+  printf '并发传输内容不一致\n' >"$OUT"
+  fail "并发传输内容一致"
+fi
+expect_ok   "限速下载"                             ssh-ecm get --limit 2M web1 /tmp/ecm-fast.bin "$RES_DOWN"
+
+echo "== 增量同步 =="
+mkdir -p "$SYNC_DIR/sub"
+printf 'one\n' >"$SYNC_DIR/a.txt"
+printf 'two\n' >"$SYNC_DIR/sub/b.txt"
+expect_out  "sync 首次上传 2 个"                    "上传/更新 2"     ssh-ecm sync web1 "$SYNC_DIR" /tmp/ecm-sync
+expect_out  "sync 二次全部跳过"                     "跳过 2"          ssh-ecm sync web1 "$SYNC_DIR" /tmp/ecm-sync
+printf 'changed\n' >"$SYNC_DIR/a.txt"
+expect_out  "sync 增量上传 1 个"                    "上传/更新 1"     ssh-ecm sync web1 "$SYNC_DIR" /tmp/ecm-sync
+ssh-ecm put web1 "$SF_LOCAL" /tmp/ecm-sync/extra.txt >/dev/null 2>&1
+expect_out  "sync --delete 删除多余文件"            "删除 1"          ssh-ecm sync --delete web1 "$SYNC_DIR" /tmp/ecm-sync
+expect_not_out "sync 已删除多余文件"                "extra.txt"       ssh-ecm ls web1 /tmp/ecm-sync
+
+echo "== 多级跳板 =="
+expect_out  "多级跳板 edge 到 target"               "target"          ssh-ecm web1 -j edge "hostname"
+expect_out  "多级跳板 -v 显示完整链路"              "→"               ssh-ecm -v web1 -j edge "hostname"
+
+echo "== 端口转发 =="
+FWD_PORT=22222
+ssh-ecm forward web1 -L 127.0.0.1:$FWD_PORT:172.28.0.10:22 >"$FWD_LOG" 2>&1 &
+FWD_PID=$!
+FWD_READY=""
+for _ in $(seq 1 50); do
+  if (echo >/dev/tcp/127.0.0.1/$FWD_PORT) 2>/dev/null; then FWD_READY=1; break; fi
+  sleep 0.1
+done
+FWD_BANNER="$(timeout 2 bash -c "exec 3<>/dev/tcp/127.0.0.1/$FWD_PORT; head -c 4 <&3" 2>/dev/null || true)"
+if [ -n "$FWD_READY" ] && [ "$FWD_BANNER" = "SSH-" ]; then
+  pass "forward -L 转发到目标 22"
+else
+  printf 'banner=%q ready=%q\n%s\n' "$FWD_BANNER" "$FWD_READY" "$(cat "$FWD_LOG" 2>/dev/null)" >"$OUT"
+  fail "forward -L 转发到目标 22"
+fi
+kill -INT "$FWD_PID" 2>/dev/null || true
+wait "$FWD_PID" 2>/dev/null || true
+
+echo "== 审计与录制 =="
+if [ -s /tmp/ssh-ecm-audit.jsonl ] && grep -q '"action":"put"' /tmp/ssh-ecm-audit.jsonl; then
+  pass "审计日志记录登录事件"
+else
+  printf '审计日志内容异常：%s\n' "$(head -3 /tmp/ssh-ecm-audit.jsonl 2>/dev/null)" >"$OUT"
+  fail "审计日志记录登录事件"
+fi
+if stat -c '%a' /tmp/ssh-ecm-audit.jsonl 2>/dev/null | grep -qx '600'; then
+  pass "审计日志权限 0600"
+else
+  fail "审计日志权限 0600"
+fi
+REC="$(mktemp)"
+if command -v script >/dev/null 2>&1; then
+  printf 'exit\n' | script -qec "ssh-ecm web1 --record $REC" /dev/null >/dev/null 2>&1 || true
+  if head -1 "$REC" 2>/dev/null | grep -q '\"version\":2'; then
+    pass "会话录制生成 cast 文件"
+  else
+    printf '录制文件内容：%s\n' "$(head -2 "$REC" 2>/dev/null)" >"$OUT"
+    fail "会话录制生成 cast 文件"
+  fi
+  if printf 'ls /tm\t\nexit\n' | script -qec "ssh-ecm sftp web1" /dev/null 2>&1 | grep -q '/tmp/'; then
+    pass "pty 下 Tab 补全"
+  else
+    fail "pty 下 Tab 补全"
+  fi
+else
+  echo "  SKIP  录制与 pty 补全（缺少 script 命令）"
+fi
+rm -f "$REC"
+ssh-ecm rm -rf web1 /tmp/ecm-sync /tmp/ecm-fast.bin >/dev/null 2>&1 || true
 
 expect_fail "get 目录未加 -r 应报错"              ssh-ecm get web1 /tmp/ecm-verify-dir
 expect_fail "SFTP 命令不支持 -i"                  ssh-ecm ls web1 /tmp -i

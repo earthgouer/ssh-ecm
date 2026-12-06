@@ -5,6 +5,15 @@
 ## [Unreleased]
 
 ### 新增
+- 配置：`version: 1`、`ssh.keepalive`、`audit.path`、多级跳板 `jumps.*.jump`（含环检测）。
+- 诊断：`config validate [--json]`、`doctor [目标] [--connect]`、`known-hosts list|rm`。
+- SFTP：通配符（ls/get/put/rm）、`ls --human --sort name|size|time --reverse`、`list --json`。
+- 传输：原子上传、`--retry`、`--limit`、`--preserve`、`--checksum`、
+  `--concurrency`、`--dry-run/-n`、递归汇总；新增 `ssh-ecm sync` 增量同步（--delete）。
+- 运维：`audit.path` JSONL 审计、`--record` asciinema v2 录制（仅输出）、
+  `forward -L/-R/-D`（含 SOCKS5）、SSH keepalive、多级跳板 `DialChain`。
+- 工程：fuzz（config/servers/splitArgs/forwardSpec/lsArgs）、benchmark、pty e2e、darwin 交叉编译、
+  覆盖率门禁扩展到 `internal/audit`。
 - 交互式 SFTP 会话 `ssh-ecm sftp <目标>`：ls/cd/lcd/pwd/get/put/mkdir/rmdir/rm/mv/chmod，
   本地与远端双目录，`~ /` `..` 解析。
 - SFTP 行编辑：`Tab` 补全命令与远端/本地路径，历史、光标移动、Ctrl-A/E/U/K/W/C/D。
@@ -21,6 +30,12 @@
 
 ### 修复
 - `api.timeout` 写整数（如 `3`）时被当作字符串解析失败的问题，现在按秒处理。
+- 断点续传、原子上传与覆盖写：部分 sftp-server 拒绝覆盖 rename，现自动退化为删除后重命名。
+- `--preserve` 去掉短选项 `-p`，避免与全局端口参数冲突。
+
+### 取舍
+- **不做 ECM 响应缓存**：响应含 root 密码，落盘违反“密码不落盘”；只缓存 IP/端口又省不掉取密码的请求，
+  收益为零。此项明确不实现。
 
 ## [1.4.0] - 2026-11-07
 

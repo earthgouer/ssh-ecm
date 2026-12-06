@@ -3,14 +3,18 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 	"golang.org/x/crypto/ssh"
 
+	"github.com/ecm/ssh-ecm/internal/audit"
 	"github.com/ecm/ssh-ecm/internal/config"
 	"github.com/ecm/ssh-ecm/internal/ecm"
 	"github.com/ecm/ssh-ecm/internal/expr"
@@ -39,14 +43,14 @@ func runLogin(cmd *cobra.Command, args []string) error {
 
 // connInfo 是解析并查询 ECM 后的连接信息。
 type connInfo struct {
-	cfg      *config.Config
-	target   *config.Target
-	jump     *config.JumpConfig
-	server   *ecm.ServerInfo
-	ip       string
-	port     int
-	suUser   string
-	jumpDesc string
+	cfg       *config.Config
+	target    *config.Target
+	jumpChain []*config.JumpConfig
+	server    *ecm.ServerInfo
+	ip        string
+	port      int
+	suUser    string
+	jumpDesc  string
 }
 
 // resolveConn 完成配置加载、目标解析、ECM 查询和端口/跳板计算，但不建立 SSH 连接。
@@ -59,11 +63,18 @@ func resolveConn(targetName string) (*connInfo, error) {
 		return nil, err
 	}
 
-	tg, jump, err := cfg.ResolveTarget(targetName)
+	tg, firstJump, err := cfg.ResolveTarget(targetName)
 	if err != nil {
 		return nil, err
 	}
-	if err := applyFlags(cfg, tg, &jump); err != nil {
+	var chain []*config.JumpConfig
+	if firstJump != nil {
+		chain, err = cfg.ResolveJumpChain(firstJump.Name)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := applyFlags(cfg, tg, &chain); err != nil {
 		return nil, err
 	}
 
@@ -85,7 +96,7 @@ func resolveConn(targetName string) (*connInfo, error) {
 	if tg.NoSu {
 		suUser = ""
 	}
-	jumpDesc := describeJump(jump)
+	jumpDesc := describeJumpChain(chain)
 
 	if flagVerbose && !flagInfo {
 		fmt.Fprintf(os.Stderr, "[verbose] IP：%s  端口：%d  用户：root\n", ip, port)
@@ -97,34 +108,50 @@ func resolveConn(targetName string) (*connInfo, error) {
 	}
 
 	return &connInfo{
-		cfg:      cfg,
-		target:   tg,
-		jump:     jump,
-		server:   info,
-		ip:       ip,
-		port:     port,
-		suUser:   suUser,
-		jumpDesc: jumpDesc,
+		cfg:       cfg,
+		target:    tg,
+		jumpChain: chain,
+		server:    info,
+		ip:        ip,
+		port:      port,
+		suUser:    suUser,
+		jumpDesc:  jumpDesc,
 	}, nil
 }
 
-func (c *connInfo) dial() (*ssh.Client, error) {
-	return sshx.Dial(&sshx.Target{
+func (c *connInfo) dial() (*sshx.Conn, error) {
+	return sshx.DialChain(&sshx.Target{
 		User:     "root",
 		IP:       c.ip,
 		Port:     c.port,
 		Password: c.server.Password,
-	}, toSSHJump(c.jump), flagTimeout)
+	}, toSSHJumps(c.jumpChain), flagTimeout, time.Duration(c.cfg.SSH.KeepAlive))
 }
 
 // login 完成一次完整流程：解析 → 调 ECM → (查询 / 登录)。
-func login(targetName, remoteCmd string) error {
+func login(targetName, remoteCmd string) (err error) {
 	ci, err := resolveConn(targetName)
 	if err != nil {
 		return err
 	}
 	if flagInfo {
 		return printInfo(ci.cfg.API, ci.target, ci.server, ci.ip, ci.port, ci.suUser, ci.jumpDesc)
+	}
+
+	action := "login"
+	if remoteCmd != "" {
+		action = "exec"
+	}
+	logger := audit.New(ci.cfg.Audit.Path)
+	if logger.Enabled() {
+		defer func() {
+			ev := audit.Event{Action: action, Target: ci.target.Alias, IP: ci.ip, Port: ci.port,
+				Jump: ci.jumpDesc, Detail: remoteCmd, OK: err == nil}
+			if err != nil {
+				ev.Err = err.Error()
+			}
+			_ = logger.Log(ev)
+		}()
 	}
 
 	sshClient, err := ci.dial()
@@ -134,7 +161,7 @@ func login(targetName, remoteCmd string) error {
 	defer sshClient.Close()
 
 	if remoteCmd != "" {
-		code, err := sshterm.RunCommand(sshClient, remoteCmd)
+		code, err := sshterm.RunCommand(sshClient.Client, remoteCmd)
 		if err != nil {
 			return err
 		}
@@ -148,17 +175,56 @@ func login(targetName, remoteCmd string) error {
 	if ci.suUser != "" {
 		initCmds = "su - " + ci.suUser + "\n"
 	}
-	if err := sshterm.RunInteractive(sshClient, initCmds); err != nil {
+
+	rec, closeRec, err := recordWriter(flagRecord)
+	if err != nil {
+		return err
+	}
+	if closeRec != nil {
+		defer closeRec()
+	}
+
+	var runErr error
+	if rec != nil {
+		runErr = sshterm.RunInteractiveRecorded(sshClient.Client, initCmds, rec)
+	} else {
+		runErr = sshterm.RunInteractive(sshClient.Client, initCmds)
+	}
+	if runErr != nil {
 		var exitErr *ssh.ExitError
-		if errors.As(err, &exitErr) {
+		if errors.As(runErr, &exitErr) {
 			if code := exitErr.ExitStatus(); code != 0 {
 				return &ExitCodeError{Code: code}
 			}
 			return nil
 		}
-		return err
+		return runErr
 	}
 	return nil
+}
+
+// recordWriter 打开录制文件（0600）。path 为空返回 nil，不录制。
+func recordWriter(path string) (io.Writer, func(), error) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return nil, nil, nil
+	}
+	if strings.HasPrefix(path, "~/") {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			path = filepath.Join(home, path[2:])
+		}
+	}
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, nil, fmt.Errorf("创建录制目录失败：%w", err)
+		}
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return nil, nil, fmt.Errorf("打开录制文件 %s 失败：%w", path, err)
+	}
+	fmt.Fprintf(os.Stderr, "录制服务端输出到 %s（不记录键盘输入）\n", path)
+	return f, func() { _ = f.Close() }, nil
 }
 
 // queryServer 调 ECM API 拿 IP / 端口 / root 密码。
@@ -177,7 +243,7 @@ func queryServer(client ecm.Client, tg *config.Target) (*ecm.ServerInfo, error) 
 }
 
 // applyFlags 用命令行 flag 覆盖 servers.csv / config.yaml 的解析结果。
-func applyFlags(cfg *config.Config, tg *config.Target, jump **config.JumpConfig) error {
+func applyFlags(cfg *config.Config, tg *config.Target, chain *[]*config.JumpConfig) error {
 	if flagPort > 0 {
 		tg.Port = flagPort
 	}
@@ -192,21 +258,21 @@ func applyFlags(cfg *config.Config, tg *config.Target, jump **config.JumpConfig)
 		if err != nil {
 			return err
 		}
-		*jump = j
+		*chain = []*config.JumpConfig{j}
 		tg.NoJump = false
 	case flagJump != "":
 		alias := strings.TrimSpace(flagJump)
 		if alias == "" {
 			return fmt.Errorf("-j 需要指定跳板别名（例如 -j bastion）")
 		}
-		j, err := cfg.ResolveJump(alias)
+		js, err := cfg.ResolveJumpChain(alias)
 		if err != nil {
 			return err
 		}
-		*jump = j
+		*chain = js
 		tg.NoJump = false
 	case flagNoJump:
-		*jump = nil
+		*chain = nil
 		tg.NoJump = true
 	}
 	return nil
@@ -276,6 +342,26 @@ func toSSHJump(j *config.JumpConfig) *sshx.Jump {
 		return nil
 	}
 	return &sshx.Jump{Name: j.Name, Host: j.Host, Port: j.Port, User: j.User, Key: j.Key, PasswordEnv: j.PasswordEnv}
+}
+
+func toSSHJumps(chain []*config.JumpConfig) []*sshx.Jump {
+	out := make([]*sshx.Jump, 0, len(chain))
+	for _, j := range chain {
+		out = append(out, toSSHJump(j))
+	}
+	return out
+}
+
+// describeJumpChain 用 → 连接多级跳板，便于 -v 与 --info 展示。
+func describeJumpChain(chain []*config.JumpConfig) string {
+	if len(chain) == 0 {
+		return "直连"
+	}
+	parts := make([]string, 0, len(chain))
+	for _, j := range chain {
+		parts = append(parts, describeJump(j))
+	}
+	return strings.Join(parts, " → ")
 }
 
 func describeJump(j *config.JumpConfig) string {

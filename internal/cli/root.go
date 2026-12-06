@@ -25,6 +25,7 @@ var (
 	flagTimeout  time.Duration
 	flagVerbose  bool
 	flagInfo     bool
+	flagRecord   string
 )
 
 // ExitCodeError 让 main 能够原样透传远端退出码。
@@ -59,6 +60,11 @@ func NewRootCmd() *cobra.Command {
   ssh-ecm put web1 ./a /tmp/a  通过 SFTP 上传文件
   ssh-ecm rm web1 /tmp/a       通过 SFTP 删除远端文件
   ssh-ecm sftp web1            进入交互式 SFTP 会话（ls/cd/get/put，带速率）
+  ssh-ecm sync web1 ./dist /opt/app   增量同步目录到远端
+  ssh-ecm config validate      校验 config.yaml 与 servers.csv
+  ssh-ecm doctor web1          环境自检（--connect 进一步验证登录）
+  ssh-ecm known-hosts list     查看/清理 TOFU 主机指纹
+  ssh-ecm forward web1 -L 10022:127.0.0.1:22   端口转发（也支持 -R / -D）
   ssh-ecm edit                 编辑 servers.csv
   ssh-ecm completion bash      输出 bash 补全脚本
   ssh-ecm version              打印版本信息`,
@@ -89,6 +95,7 @@ func NewRootCmd() *cobra.Command {
 	pf.DurationVarP(&flagTimeout, "timeout", "t", 10*time.Second, "SSH 连接超时")
 	pf.BoolVarP(&flagVerbose, "verbose", "v", false, "打印解析后的连接信息（绝不打印密码）")
 	pf.BoolVarP(&flagInfo, "info", "i", false, "查询模式：打印服务器信息（含 root 密码）后退出，不登录")
+	pf.StringVar(&flagRecord, "record", "", "录制交互会话的服务端输出（asciinema v2 cast，不记录键盘输入）")
 
 	root.AddCommand(
 		newListCmd(),
@@ -100,6 +107,11 @@ func NewRootCmd() *cobra.Command {
 		newPutCmd(),
 		newRmCmd(),
 		newSftpCmd(),
+		newSyncCmd(),
+		newConfigCmd(),
+		newDoctorCmd(),
+		newKnownHostsCmd(),
+		newForwardCmd(),
 	)
 	return root
 }

@@ -67,3 +67,43 @@ SSH_ECM_CONFIG_DIR=~/.config/ssh-ecm-test ssh-ecm web1
 ```
 
 生产目录建议 `chmod 700`，配置文件 `chmod 600`。
+## 新功能相关（v1.5 开发分支）
+
+### 配置与诊断
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| `配置版本 N 高于本工具支持` | 配置是更新版本写的 | 升级 ssh-ecm；或把 `version` 改回 1 |
+| `跳板链路形成环` | jumps 互相引用 | 按报错里的链路删掉一环 |
+| `ssh.keepalive 不能为负数` | 取值非法 | 写 30s，或 0 关闭 |
+| doctor 的 `ECM 查询` 404 | 用别名查但 ECM 只认 ID/IP | `ssh-ecm doctor <别名>` 会自动解析；仍失败就检查清单 target |
+| doctor 只报权限提示 | 配置目录/文件权限过宽 | 按提示 `chmod 700` 目录、`chmod 600` 文件 |
+
+### 传输
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| `校验失败：sha256 不一致` | 传输损坏或远端文件被改 | 重传；仍失败检查磁盘/网络 |
+| `重命名远端文件 ... 失败` | 服务端拒绝覆盖或 `--atomic` 与权限冲突 | 工具会尝试删目标再 rename；仍失败用 `--atomic=false` |
+| `--concurrency` 没有生效 | 与 `-c` 或 `--limit` 同时使用 | 自动退回串行，属预期；去掉其一再试 |
+| sync 每次都重传 | mtime 未保留/被远端改写 | 工具默认保留 mtime；确认远端盘支持 `Chtimes` |
+| sync 的 `跳过` 数量为 0 | 本地文件确实变了 | 正常；看 `上传/更新` 数量 |
+
+### 转发、审计与录制
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| `address already in use` | 本地端口被占用 | 换端口；`-L` 支持 `bind:port:host:port` |
+| `-R` 启动失败 | 目标机 sshd 禁止远端监听/GatewayPorts | 让管理员放开，或改用 `-L` |
+| 审计文件没有生成 | `audit.path` 为空 | 配置一个可写路径（0600 自动设置） |
+| 录像是空的 | 非交互模式不录制 | 只在交互登录（不带远端命令）时生效 |
+| 录像里没有输入 | 设计如此 | 只记录服务端输出，避免记录密码 |
+| `known-hosts rm` 删不掉 | 条目是哈希格式（`|1|...`） | 按提示手工编辑 `known_hosts` |
+
+### fuzz / 基准
+
+```
+make test                                   # 会跑种子用例
+go test ./internal/config -fuzz FuzzDecodeStrict -fuzztime 30s
+go test ./internal/cli -bench . -benchmem
+```

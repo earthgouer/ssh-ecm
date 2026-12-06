@@ -9,18 +9,27 @@ import (
 
 func newCompletionCmd() *cobra.Command {
 	return &cobra.Command{
-		Use:   "completion [bash]",
-		Short: "输出 shell 补全脚本（bash）",
-		Long: `输出 bash 补全脚本。加入 ~/.bashrc 后，ssh-ecm <TAB> 会补全 servers.csv 里的别名：
+		Use:   "completion [bash|zsh|fish]",
+		Short: "输出 shell 补全脚本（bash/zsh/fish）",
+		Long: `输出 shell 补全脚本：
 
-  source <(ssh-ecm completion bash)`,
+  source <(ssh-ecm completion bash)   # 写入 ~/.bashrc
+  source <(ssh-ecm completion zsh)    # 写入 ~/.zshrc
+  ssh-ecm completion fish > ~/.config/fish/completions/ssh-ecm.fish
+`,
 		Args:      cobra.ExactArgs(1),
-		ValidArgs: []string{"bash"},
+		ValidArgs: []string{"bash", "zsh", "fish"},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if args[0] != "bash" {
-				return fmt.Errorf("暂只支持 bash，收到 %q（用法：ssh-ecm completion bash）", args[0])
+			switch args[0] {
+			case "bash":
+				return cmd.Root().GenBashCompletion(os.Stdout)
+			case "zsh":
+				return cmd.Root().GenZshCompletion(os.Stdout)
+			case "fish":
+				return cmd.Root().GenFishCompletion(os.Stdout, true)
+			default:
+				return fmt.Errorf("不支持的 shell %q（可用：bash/zsh/fish）", args[0])
 			}
-			return cmd.Root().GenBashCompletion(os.Stdout)
 		},
 	}
 }

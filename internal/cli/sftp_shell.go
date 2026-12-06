@@ -6,7 +6,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"unicode"
@@ -14,21 +13,23 @@ import (
 	"github.com/pkg/sftp"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
+
+	"github.com/ecm/ssh-ecm/internal/sshx"
 )
 
 const sftpShellHelp = "可用命令：\n" +
-	"  ls [-l] [路径]          列出远端目录（-l 长格式）\n" +
+	"  ls [-l] [-h] [-r] [--sort name|size|time] [路径]  列出远端目录\n" +
 	"  cd <目录>               切换远端目录（.. 上级，~ 家目录）\n" +
 	"  pwd                     显示远端当前目录\n" +
-	"  lls [-l] [路径]         列出本地目录\n" +
+	"  lls [-l] [-h] [-r] [路径]  列出本地目录\n" +
 	"  lcd <目录>              切换本地目录\n" +
 	"  lpwd                    显示本地当前目录\n" +
-	"  get [-r] [-c] <远端> [本地]   下载（-r 目录，-c 续传）\n" +
-	"  put [-r] [-c] <本地> [远端]   上传（-r 目录，-c 续传）\n" +
+	"  get [-r] [-c] [-n] <远端> [本地]   下载（-r 目录，-c 续传，-n 预演）\n" +
+	"  put [-r] [-c] [-n] <本地> [远端]   上传（-r 目录，-c 续传，-n 预演）\n" +
 	"  reget/reput <...>        同上，但总是断点续传\n" +
 	"  mkdir <目录>            创建远端目录（自动建父目录）\n" +
 	"  rmdir <目录>            删除空目录\n" +
-	"  rm [-r] [-f] <路径>...   删除远端文件/目录\n" +
+	"  rm [-r] [-f] [-n] <路径>...   删除远端文件/目录\n" +
 	"  mv <旧路径> <新路径>     重命名或移动\n" +
 	"  chmod <模式> <路径>      修改权限（如 644、0755）\n" +
 	"  help / ?                显示本帮助\n" +
@@ -41,7 +42,7 @@ func newSftpCmd() *cobra.Command {
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: completeTargets,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return withSFTP(args[0], func(c *sftp.Client) error {
+			return withSFTP(args[0], "sftp", "interactive", func(c *sftp.Client, _ *sshx.Conn) error {
 				prompt := term.IsTerminal(int(os.Stdin.Fd()))
 				return runSftpShell(c, os.Stdin, os.Stdout, os.Stderr, prompt)
 			})
@@ -245,27 +246,27 @@ func (s *sftpShell) lcd(args []string) error {
 }
 
 func (s *sftpShell) ls(args []string) error {
-	flags, pos, err := splitFlags(args, map[string]bool{"-l": true})
+	opt, pos, err := parseLsArgs(args)
 	if err != nil {
 		return err
 	}
 	if len(pos) > 1 {
-		return fmt.Errorf("用法：ls [-l] [路径]")
+		return fmt.Errorf("用法：ls [-l] [-h] [-r] [--sort name|size|time] [路径]")
 	}
 	target := s.remoteDir
 	if len(pos) == 1 {
 		target = s.remotePath(pos[0])
 	}
-	return sftpLsTo(s.out, s.c, target, flags["-l"])
+	return sftpLsTo(s.out, s.c, target, opt)
 }
 
 func (s *sftpShell) lls(args []string) error {
-	flags, pos, err := splitFlags(args, map[string]bool{"-l": true})
+	opt, pos, err := parseLsArgs(args)
 	if err != nil {
 		return err
 	}
 	if len(pos) > 1 {
-		return fmt.Errorf("用法：lls [-l] [路径]")
+		return fmt.Errorf("用法：lls [-l] [-h] [-r] [--sort name|size|time] [路径]")
 	}
 	target := s.localDir
 	if len(pos) == 1 {
@@ -275,24 +276,26 @@ func (s *sftpShell) lls(args []string) error {
 	if err != nil {
 		return fmt.Errorf("读取本地目录 %s 失败：%w", target, err)
 	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	infos := make([]os.FileInfo, 0, len(entries))
 	for _, e := range entries {
-		info, err := e.Info()
-		if err != nil {
-			continue
+		if info, err := e.Info(); err == nil {
+			infos = append(infos, info)
 		}
-		printFileInfo(s.out, info, flags["-l"])
+	}
+	sortEntries(infos, opt)
+	for _, info := range infos {
+		printFileInfo(s.out, info, opt)
 	}
 	return nil
 }
 
 func (s *sftpShell) get(args []string, alwaysResume bool) error {
-	flags, pos, err := splitFlags(args, map[string]bool{"-r": true, "-c": true})
+	flags, pos, err := splitFlags(args, map[string]bool{"-r": true, "-c": true, "-n": true})
 	if err != nil {
 		return err
 	}
 	if len(pos) < 1 || len(pos) > 2 {
-		return fmt.Errorf("用法：get [-r] [-c] <远端> [本地]")
+		return fmt.Errorf("用法：get [-r] [-c] [-n] <远端> [本地]")
 	}
 	remote := s.remotePath(pos[0])
 	local := ""
@@ -305,16 +308,22 @@ func (s *sftpShell) get(args []string, alwaysResume bool) error {
 		}
 		local = filepath.Join(s.localDir, base)
 	}
-	return sftpGet(s.c, remote, local, flags["-r"], flags["-c"] || alwaysResume)
+	opt := transferOpts{
+		recursive: flags["-r"],
+		resume:    flags["-c"] || alwaysResume,
+		dryRun:    flags["-n"],
+		atomic:    true,
+	}
+	return sftpGet(s.c, nil, remote, local, opt)
 }
 
 func (s *sftpShell) put(args []string, alwaysResume bool) error {
-	flags, pos, err := splitFlags(args, map[string]bool{"-r": true, "-c": true})
+	flags, pos, err := splitFlags(args, map[string]bool{"-r": true, "-c": true, "-n": true})
 	if err != nil {
 		return err
 	}
 	if len(pos) < 1 || len(pos) > 2 {
-		return fmt.Errorf("用法：put [-r] [-c] <本地> [远端]")
+		return fmt.Errorf("用法：put [-r] [-c] [-n] <本地> [远端]")
 	}
 	local := s.localPath(pos[0])
 	remote := ""
@@ -323,7 +332,13 @@ func (s *sftpShell) put(args []string, alwaysResume bool) error {
 	} else {
 		remote = path.Join(s.remoteDir, filepath.Base(filepath.Clean(local)))
 	}
-	return sftpPut(s.c, local, remote, flags["-r"], flags["-c"] || alwaysResume)
+	opt := transferOpts{
+		recursive: flags["-r"],
+		resume:    flags["-c"] || alwaysResume,
+		dryRun:    flags["-n"],
+		atomic:    true,
+	}
+	return sftpPut(s.c, nil, local, remote, opt)
 }
 
 func (s *sftpShell) mkdir(args []string) error {
@@ -349,16 +364,25 @@ func (s *sftpShell) rmdir(args []string) error {
 }
 
 func (s *sftpShell) rm(args []string) error {
-	flags, pos, err := splitFlags(args, map[string]bool{"-r": true, "-f": true})
+	flags, pos, err := splitFlags(args, map[string]bool{"-r": true, "-f": true, "-n": true})
 	if err != nil {
 		return err
 	}
 	if len(pos) == 0 {
-		return fmt.Errorf("用法：rm [-r] [-f] <路径>...")
+		return fmt.Errorf("用法：rm [-r] [-f] [-n] <路径>...")
 	}
 	for _, p := range pos {
-		if err := sftpRemove(s.c, s.remotePath(p), flags["-r"], flags["-f"]); err != nil {
+		matches, err := expandRemote(s.c, s.remotePath(p))
+		if err != nil {
+			if flags["-f"] {
+				continue
+			}
 			return err
+		}
+		for _, m := range matches {
+			if err := sftpRemove(s.c, m, flags["-r"], flags["-f"], flags["-n"]); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -470,4 +494,48 @@ func splitArgs(line string) ([]string, error) {
 		args = append(args, cur.String())
 	}
 	return args, nil
+}
+
+// parseLsArgs 解析 ls/lls 的显示开关，交互模式没有 pflag，这里手写。
+func parseLsArgs(args []string) (lsOptions, []string, error) {
+	opt := lsOptions{sortBy: "name"}
+	var pos []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--":
+			pos = append(pos, args[i+1:]...)
+			return opt, pos, nil
+		case a == "-l":
+			opt.long = true
+		case a == "-h":
+			opt.human = true
+		case a == "-r" || a == "--reverse":
+			opt.reverse = true
+		case a == "--sort":
+			if i+1 >= len(args) {
+				return opt, nil, fmt.Errorf("--sort 需要参数（name/size/time）")
+			}
+			i++
+			opt.sortBy = strings.ToLower(args[i])
+		case strings.HasPrefix(a, "--sort="):
+			opt.sortBy = strings.ToLower(strings.TrimPrefix(a, "--sort="))
+		case strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--"):
+			for _, ch := range a[1:] {
+				switch ch {
+				case 'l':
+					opt.long = true
+				case 'h':
+					opt.human = true
+				case 'r':
+					opt.reverse = true
+				default:
+					return opt, nil, fmt.Errorf("不支持的选项 -%c", ch)
+				}
+			}
+		default:
+			pos = append(pos, a)
+		}
+	}
+	return opt, pos, nil
 }

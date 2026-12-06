@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -206,6 +207,17 @@ type DefaultsConfig struct {
 	Port int `yaml:"port"`
 }
 
+// SSHConfig 对应 config.yaml 的 ssh 段。
+type SSHConfig struct {
+	// KeepAlive 是 SSH 保活间隔；0 表示关闭。
+	KeepAlive Duration `yaml:"keepalive"`
+}
+
+// AuditConfig 对应 config.yaml 的 audit 段。Path 为空表示不记录。
+type AuditConfig struct {
+	Path string `yaml:"path"`
+}
+
 // JumpConfig 是一台跳板机的定义。
 type JumpConfig struct {
 	Name string `yaml:"-"`
@@ -213,6 +225,8 @@ type JumpConfig struct {
 	Port int    `yaml:"port"`
 	User string `yaml:"user"`
 	Key  string `yaml:"key"`
+	// Jump 指向下一跳跳板机别名，空或 "-" 表示这一跳直接连目标。
+	Jump string `yaml:"jump"`
 	// PasswordEnv 指定存放跳板机密码的环境变量名。不配时，如果跳板机只允许密码登录，
 	// 工具会在公钥认证失败后于终端提示输入（不回显、不落盘）。
 	PasswordEnv string `yaml:"password_env"`
@@ -230,8 +244,12 @@ type AliasConfig struct {
 
 // Config 是 config.yaml 的内存表示。
 type Config struct {
+	// Version 是配置格式版本，缺省按 1 处理。
+	Version  int                    `yaml:"version"`
 	API      APIConfig              `yaml:"api"`
 	Defaults DefaultsConfig         `yaml:"defaults"`
+	SSH      SSHConfig              `yaml:"ssh"`
+	Audit    AuditConfig            `yaml:"audit"`
 	Jumps    map[string]JumpConfig  `yaml:"jumps"`
 	Aliases  map[string]AliasConfig `yaml:"aliases"`
 
@@ -290,6 +308,14 @@ func EnsureDir() error {
 }
 
 const configTemplate = `# ssh-ecm 全局配置（服务器清单请编辑同目录下的 servers.csv）
+version: 1
+
+ssh:
+  keepalive: 30s          # SSH 保活间隔（如 30s），0 关闭
+
+audit:
+  path: ""                # 审计日志（JSONL）；留空不记录，例：~/.config/ssh-ecm/audit.jsonl
+
 api:
   url: https://ecm.example.com/api/v1   # 改成真实的 ECM API 地址
   token_env: ECM_TOKEN                  # token 从该环境变量读取（export ECM_TOKEN=...）
@@ -343,8 +369,9 @@ jumps:
   #   host: 10.10.0.1
   #   port: 22
   #   user: myname
-  #   key: ~/.ssh/id_rsa                # 缺省用 ~/.ssh/id_rsa / id_ed25519 + ssh-agent
-  #   password_env: BASTION_PASSWORD    # 跳板机只允许密码登录时用（不配则在终端提示输入）
+#   key: ~/.ssh/id_rsa                # 缺省用 ~/.ssh/id_rsa / id_ed25519 + ssh-agent
+#   password_env: BASTION_PASSWORD    # 跳板机只允许密码登录时用（不配则在终端提示输入）
+#   jump: bastion2                    # 多级跳板：先经 bastion2，再到本机
 `
 
 const serversTemplate = `# ssh-ecm 服务器清单（CSV，带表头；可直接用 Excel 编辑）
@@ -415,6 +442,9 @@ func Load(cfgPath string) (*Config, error) {
 
 // validate 校验 config.yaml 的语义。结构层面的问题（字段名、类型、重复键）
 // 已在 decodeStrict 里拦掉；这里检查取值范围与跨字段引用，并尽量带上行号。
+// currentConfigVersion 是当前支持的配置格式版本。
+const currentConfigVersion = 1
+
 func (c *Config) validate(path string, lines *yamlLineIndex) error {
 	fail := func(line int, format string, args ...any) error {
 		msg := fmt.Sprintf(format, args...)
@@ -422,6 +452,16 @@ func (c *Config) validate(path string, lines *yamlLineIndex) error {
 			return fmt.Errorf("配置 %s 第 %d 行：%s", path, line, msg)
 		}
 		return fmt.Errorf("配置 %s：%s", path, msg)
+	}
+
+	switch {
+	case c.Version < 0:
+		return fail(lines.at("version"), "version 非法：%d（应为 1）", c.Version)
+	case c.Version > currentConfigVersion:
+		return fail(lines.at("version"), "配置版本 %d 高于本工具支持的 %d，请升级 ssh-ecm", c.Version, currentConfigVersion)
+	}
+	if c.SSH.KeepAlive < 0 {
+		return fail(lines.at("ssh", "keepalive"), "ssh.keepalive 不能为负数：%s", time.Duration(c.SSH.KeepAlive))
 	}
 
 	for name, j := range c.Jumps {
@@ -438,6 +478,17 @@ func (c *Config) validate(path string, lines *yamlLineIndex) error {
 			return fail(lines.at("jumps", name, "password_env"),
 				"jumps.%s 的 password_env %q 不是合法的环境变量名（只能含字母、数字、下划线，且不能以数字开头）", name, j.PasswordEnv)
 		}
+		if next := normalizeDash(j.Jump); next != "" {
+			if next == name {
+				return fail(lines.at("jumps", name, "jump"), "jumps.%s 的 jump 不能指向自己", name)
+			}
+			if _, ok := c.Jumps[next]; !ok {
+				return fail(lines.at("jumps", name, "jump"), "jumps.%s 的 jump 指向未定义的跳板机 %q", name, next)
+			}
+		}
+	}
+	if err := c.checkJumpCycles(path, lines); err != nil {
+		return err
 	}
 	for name, a := range c.Aliases {
 		if name == "" {
@@ -536,17 +587,97 @@ func (c *Config) hasAlias(alias string) bool {
 }
 
 // ResolveJump 按别名取跳板机定义；空别名表示直连。
+// checkJumpCycles 用 DFS 检测多级跳板链路里的环。
+func (c *Config) checkJumpCycles(path string, lines *yamlLineIndex) error {
+	const (
+		white = iota
+		gray
+		black
+	)
+	state := make(map[string]int, len(c.Jumps))
+	names := make([]string, 0, len(c.Jumps))
+	for name := range c.Jumps {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	var stack []string
+	var visit func(string) error
+	visit = func(name string) error {
+		state[name] = gray
+		stack = append(stack, name)
+		next := normalizeDash(c.Jumps[name].Jump)
+		if next != "" && state[next] == gray {
+			start := 0
+			for i, n := range stack {
+				if n == next {
+					start = i
+					break
+				}
+			}
+			cycle := append(append([]string{}, stack[start:]...), next)
+			return fmt.Errorf("配置 %s 第 %d 行：jumps.%s 的跳板链路形成环：%s",
+				path, lines.at("jumps", name, "jump"), name, strings.Join(cycle, " → "))
+		}
+		if next != "" && state[next] == white {
+			if err := visit(next); err != nil {
+				return err
+			}
+		}
+		stack = stack[:len(stack)-1]
+		state[name] = black
+		return nil
+	}
+	for _, name := range names {
+		if state[name] == white {
+			if err := visit(name); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func (c *Config) ResolveJump(alias string) (*JumpConfig, error) {
 	alias = strings.TrimSpace(alias)
 	if alias == "" {
 		return nil, nil
 	}
-	j, ok := c.Jumps[alias]
-	if !ok {
-		return nil, fmt.Errorf("找不到跳板机 %q：请先在 %s 的 jumps 段定义该别名", alias, ConfigPath())
+	chain, err := c.ResolveJumpChain(alias)
+	if err != nil || len(chain) == 0 {
+		return nil, err
 	}
+	return chain[0], nil
+}
+
+// ResolveJumpChain 返回从入口跳板到目标的完整跳板链路（可能为空，表示直连）。
+func (c *Config) ResolveJumpChain(alias string) ([]*JumpConfig, error) {
+	alias = strings.TrimSpace(alias)
+	if alias == "" {
+		return nil, nil
+	}
+	var chain []*JumpConfig
+	seen := map[string]bool{}
+	for name := alias; name != ""; {
+		if seen[name] {
+			return nil, fmt.Errorf("跳板链路形成环：%s", alias)
+		}
+		seen[name] = true
+		j, ok := c.Jumps[name]
+		if !ok {
+			return nil, fmt.Errorf("找不到跳板机 %q：请先在 %s 的 jumps 段定义该别名", name, ConfigPath())
+		}
+		chain = append(chain, fillJump(name, j))
+		name = normalizeDash(j.Jump)
+	}
+	return chain, nil
+}
+
+// fillJump 给一跳跳板补默认端口/用户并展开密钥路径。
+func fillJump(name string, j JumpConfig) *JumpConfig {
 	res := j
-	res.Name = alias
+	res.Name = name
+	res.Jump = normalizeDash(res.Jump)
 	if res.Port == 0 {
 		res.Port = 22
 	}
@@ -554,7 +685,7 @@ func (c *Config) ResolveJump(alias string) (*JumpConfig, error) {
 		res.User = CurrentUser()
 	}
 	res.Key = expandHome(res.Key)
-	return &res, nil
+	return &res
 }
 
 // CurrentUser 返回本机当前用户名（跳板机默认用户）。

@@ -8,7 +8,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -16,8 +15,6 @@ import (
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
 	"golang.org/x/crypto/ssh/knownhosts"
-
-	"github.com/ecm/ssh-ecm/internal/config"
 )
 
 // Target 是最终要连的机器。
@@ -39,85 +36,12 @@ type Jump struct {
 	PasswordEnv string
 }
 
-// Dial 建立 SSH 连接。jump 为 nil 时直连。
-func Dial(target *Target, jump *Jump, timeout time.Duration) (*ssh.Client, error) {
-	if target == nil || strings.TrimSpace(target.IP) == "" {
-		return nil, fmt.Errorf("目标 IP 为空")
-	}
-	if target.Port <= 0 {
-		target.Port = 22
-	}
-	if strings.TrimSpace(target.User) == "" {
-		target.User = "root"
-	}
-	if timeout <= 0 {
-		timeout = 10 * time.Second
-	}
-
-	hostKeyCB, err := tofuCallback(config.KnownHostsPath())
-	if err != nil {
-		return nil, err
-	}
-
-	addr := net.JoinHostPort(target.IP, strconv.Itoa(target.Port))
-	targetCfg := &ssh.ClientConfig{
-		User:            target.User,
-		Auth:            []ssh.AuthMethod{ssh.Password(target.Password)},
-		HostKeyCallback: hostKeyCB,
-		Timeout:         timeout,
-	}
-
+// Dial 建立 SSH 连接（单跳版本，内部调用 DialChain）。
+func Dial(target *Target, jump *Jump, timeout time.Duration) (*Conn, error) {
 	if jump == nil {
-		client, err := ssh.Dial("tcp", addr, targetCfg)
-		if err != nil {
-			return nil, explainDialError(addr, err)
-		}
-		return client, nil
+		return DialChain(target, nil, timeout, 0)
 	}
-
-	jumpAddr := net.JoinHostPort(jump.Host, strconv.Itoa(jump.Port))
-	auths, err := jumpAuth(jump)
-	if err != nil {
-		return nil, err
-	}
-	jumpCfg := &ssh.ClientConfig{
-		User:            jump.User,
-		Auth:            auths,
-		HostKeyCallback: hostKeyCB,
-		Timeout:         timeout,
-	}
-	jclient, err := ssh.Dial("tcp", jumpAddr, jumpCfg)
-	if err != nil {
-		return nil, explainJumpDialError(jumpAddr, err)
-	}
-
-	type dialResult struct {
-		conn net.Conn
-		err  error
-	}
-	ch := make(chan dialResult, 1)
-	go func() {
-		conn, err := jclient.Dial("tcp", addr)
-		ch <- dialResult{conn: conn, err: err}
-	}()
-
-	select {
-	case r := <-ch:
-		if r.err != nil {
-			jclient.Close()
-			return nil, fmt.Errorf("经跳板机 %s 连接目标 %s 失败：%w", jumpAddr, addr, explainDialError(addr, r.err))
-		}
-		cc, chans, reqs, err := ssh.NewClientConn(r.conn, addr, targetCfg)
-		if err != nil {
-			r.conn.Close()
-			jclient.Close()
-			return nil, explainDialError(addr, err)
-		}
-		return ssh.NewClient(cc, chans, reqs), nil
-	case <-time.After(timeout):
-		jclient.Close()
-		return nil, fmt.Errorf("经跳板机 %s 连接目标 %s 超时（%s）", jumpAddr, addr, timeout)
-	}
+	return DialChain(target, []*Jump{jump}, timeout, 0)
 }
 
 // jumpAuth 组装跳板机认证方式：公钥优先（ssh-agent + 私钥文件），

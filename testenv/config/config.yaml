@@ -1,4 +1,12 @@
 # 本地测试环境配置（配合 testenv/up.sh 使用）
+version: 1
+
+ssh:
+  keepalive: 30s
+
+audit:
+  path: /tmp/ssh-ecm-audit.jsonl
+
 api:
   url: http://127.0.0.1:18080/api/v1
   token_env: ECM_TOKEN
@@ -13,3 +21,14 @@ jumps:
     port: 12223
     user: root
     password_env: BASTION_PASSWORD
+  bastion_inner:
+    host: 172.28.0.11
+    port: 22
+    user: root
+    password_env: BASTION_PASSWORD
+  edge:
+    host: 127.0.0.1
+    port: 12223
+    user: root
+    password_env: BASTION_PASSWORD
+    jump: bastion_inner

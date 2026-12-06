@@ -2,7 +2,7 @@
 GO ?= go
 PKGS ?= ./...
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
-COVER_PKGS ?= ./internal/config ./internal/progress
+COVER_PKGS ?= ./internal/config ./internal/progress ./internal/audit
 GOFILES = $(shell find . -name '*.go' -not -path './dist/*')
 
 .PHONY: help fmt fmt-check vet test race cover cover-gate build e2e clean

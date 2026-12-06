@@ -34,6 +34,12 @@ func terminalModes() ssh.TerminalModes {
 // initCmds 在 shell 建立后立即写入（例如 "su - app\n"）；不等待提示符，
 // 直接写入即可，pty 输入有缓冲，远端 shell 读到后会执行。
 func RunInteractive(client *ssh.Client, initCmds string) error {
+	return RunInteractiveRecorded(client, initCmds, nil)
+}
+
+// RunInteractiveRecorded 与 RunInteractive 相同，但把服务端输出额外写入 rec
+// （asciinema v2）。rec 为 nil 时等价于 RunInteractive。
+func RunInteractiveRecorded(client *ssh.Client, initCmds string, rec io.Writer) error {
 	session, err := client.NewSession()
 	if err != nil {
 		return fmt.Errorf("创建 SSH 会话失败：%w", err)
@@ -51,8 +57,14 @@ func RunInteractive(client *ssh.Client, initCmds string) error {
 		return fmt.Errorf("申请远端 PTY 失败：%w", err)
 	}
 
-	session.Stdout = os.Stdout
-	session.Stderr = os.Stderr
+	var stdout, stderr io.Writer = os.Stdout, os.Stderr
+	if rec != nil {
+		cw := newCastWriter(rec, width, height)
+		stdout = io.MultiWriter(os.Stdout, cw)
+		stderr = io.MultiWriter(os.Stderr, cw)
+	}
+	session.Stdout = stdout
+	session.Stderr = stderr
 
 	// 用管道把「initCmds + 本机键盘输入」串起来，保证 su 命令只写一次且先于用户输入。
 	pr, pw := io.Pipe()

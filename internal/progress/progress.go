@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -18,6 +19,7 @@ type Meter struct {
 	now   func() time.Time
 	every time.Duration
 
+	mu    sync.Mutex
 	start time.Time
 	last  time.Time
 	n     int64
@@ -42,6 +44,8 @@ func New(out io.Writer, label string, total int64, tty bool) *Meter {
 
 // Write 记录已传输字节数；到刷新间隔时输出当前进度。
 func (m *Meter) Write(p []byte) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.n += int64(len(p))
 	if m.tty && m.now().Sub(m.last) >= m.every {
 		m.last = m.now()
@@ -52,6 +56,8 @@ func (m *Meter) Write(p []byte) (int, error) {
 
 // Finish 结束进度：TTY 下补一个换行，非 TTY 下打印一行摘要。
 func (m *Meter) Finish() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.tty {
 		fmt.Fprintln(m.out, m.line(true))
 		return
@@ -61,6 +67,8 @@ func (m *Meter) Finish() {
 
 // Abort 在传输失败时收尾，避免进度行与错误信息粘在一起。
 func (m *Meter) Abort() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.tty {
 		fmt.Fprintln(m.out)
 	}
