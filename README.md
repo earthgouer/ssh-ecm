@@ -18,7 +18,8 @@
 - **密码不落盘**：token 只从环境变量读，root 密码仅在内存中流转，TOFU 指纹独立存放。
 - **配置严格可诊断**：未知字段直接报错并提示拼写，类型/重复键/端口/超时越界都带行号。
 - **连接链路完整**：直连或跳板、ECM 自动查询、远端 PTY、退出码透传。
-- **SFTP 好用**：ls/get/put/rm，递归、断点续传、实时速率；交互式会话支持 Tab 补全与历史。
+- **SFTP 好用**：ls/get/put/rm，递归、断点续传、实时速率；交互式会话支持 Tab 补全、历史与
+  reget/reput。
 - **可验证**：关键包 100% 单测覆盖，Docker e2e 覆盖直连/跳板/交互/续传。
 
 ## 目录
@@ -28,6 +29,7 @@
 - [首次运行](#首次运行)
 - [config.yaml](#configyaml)
 - [servers.csv（服务器清单）](#serverscsv服务器清单)
+- [Excel 使用流程](#excel-使用流程)
 - [常用命令](#常用命令)
 - [SFTP 文件传输](#sftp-文件传输)
 - [补全](#补全)
@@ -39,13 +41,14 @@
 
 ```bash
 ./scripts/build.sh          # 产出 dist/ssh-ecm-linux-amd64 与 dist/ssh-ecm-linux-arm64
+make build                  # 同上（版本号自动取 git describe）
 ```
 
 要求 Go ≥ 1.21（`CGO_ENABLED=0` 静态编译，麒麟 glibc 2.28 级别即可运行）。
 
 ## 首次运行
 
-任意命令（如 `ssh-ecm list`）会自动创建：
+首次运行 `ssh-ecm list`、登录或 SFTP 命令时会自动创建（`version` 只读取路径，不会创建）：
 
 ```
 ~/.config/ssh-ecm/          0700
@@ -194,8 +197,10 @@ ssh-ecm                       # 无参数：上下键选服务器，回车连接
 ssh-ecm list                  # 列出全部服务器
 ssh-ecm ls web1 /tmp          # SFTP：列出远端目录
 ssh-ecm get web1 /tmp/a ./a   # SFTP：下载文件
+ssh-ecm get -c web1 /tmp/a .    # SFTP：断点续传
 ssh-ecm put web1 ./a /tmp/a   # SFTP：上传文件
 ssh-ecm rm web1 /tmp/a        # SFTP：删除远端文件
+ssh-ecm sftp web1             # 交互式 SFTP（Tab 补全、断点续传、速率）
 ssh-ecm edit                  # 编辑 servers.csv（$EDITOR，默认 vi）
 ssh-ecm completion bash       # 输出 bash 补全脚本
 ssh-ecm version               # 版本与编译信息
@@ -212,7 +217,7 @@ stdin/stdout 不是终端时（管道、脚本、CI）自动退化为编号输�
 
 ## SFTP 文件传输
 
-`ls / get / put / rm` 复用同一套目标解析、ECM 查询和跳板链路；跳板模式不需要额外配置，`Dial` 返回的已经是到目标机的 SSH 连接。
+`ls / get / put / rm` 与交互式 `sftp` 复用同一套目标解析、ECM 查询和跳板链路；跳板模式不需要额外配置，`Dial` 返回的已经是到目标机的 SSH 连接。
 
 ```bash
 ssh-ecm ls web1 /var/log                 # 列目录
@@ -233,8 +238,8 @@ ssh-ecm rm -r web1 /tmp/dir
 - SFTP 会话始终以 root 身份运行，`-u/--su-user` 不适用（会直接报错）。
 - `get` 不写本地路径时使用远端文件名；`put` 不写远端路径时使用本地文件名。
 - `-r` 用于目录；`rm -f` 忽略不存在的路径。
-- `-c/--resume` 断点续传：按本地/远端已有大小从断点继续；两边一样大时跳过，已有部分比完整文件
-  还大时报错（避免把错误文件悄悄覆盖）。交互式里也可以用 `reget` / `reput`。
+- `-c/--resume` 断点续传：按本地/远端已有大小从断点继续；两边大小一致（且非空）时跳过，
+  已有部分比完整文件还大时报错（避免把错误文件悄悄覆盖）。交互式里也可以用 `reget` / `reput`。
 - SFTP 命令不支持 `-i/--info`。
 
 ### 交互式会话
@@ -247,7 +252,8 @@ ssh-ecm sftp web1              # 进入交互式会话，提示符 sftp:/root>
 |---|---|
 | `ls [-l] [路径]` / `pwd` / `cd <目录>` | 浏览远端（`~` 家目录、`..` 上级） |
 | `lls [-l] [路径]` / `lpwd` / `lcd <目录>` | 浏览本地 |
-| `get [-r] <远端> [本地]` / `put [-r] <本地> [远端]` | 上传下载，实时显示百分比、速率、剩余时间 |
+| `get [-r] [-c] <远端> [本地]` / `put [-r] [-c] <本地> [远端]` | 上传下载，实时显示百分比、速率、剩余时间；`-c` 续传 |
+| `reget` / `reput` | 等同 `get -c` / `put -c`，总是断点续传 |
 | `mkdir` / `rmdir` / `rm [-r] [-f]` / `mv` / `chmod` | 远端文件管理 |
 | `help` / `exit` | 帮助、退出 |
 
