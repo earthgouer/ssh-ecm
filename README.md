@@ -109,7 +109,7 @@ api:
 - `extract / info / success / error_message` 里**直接写表达式**，不要加 `${}`；
   `${}` 只用于 `request` 的 path/query/headers/body 插值。
 - `info.rows` 写了就**整体替换**默认 8 行；如果没包含 `meta.password`，`--info` 会提示不会打印密码。
-- 配置在加载时就会校验：表达式语法错误、`extract` 里用 `env.*`、表格行缺 label 等都会直接报错并指明是哪个键。
+- 配置在加载时严格校验：**字段名写错（会提示"是不是想写 xxx"）、类型不对、重复键、端口越界**都会直接报错，并尽量带行号；表达式语法错误、`extract` 里用 `env.*`、表格行缺 label 等也会指明是哪个键。
 
 ## servers.csv（服务器清单）
 

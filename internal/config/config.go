@@ -32,25 +32,30 @@ type Duration time.Duration
 
 // UnmarshalYAML 支持字符串与整数（整数按秒处理）。
 func (d *Duration) UnmarshalYAML(n *yaml.Node) error {
-	var s string
-	if err := n.Decode(&s); err == nil {
-		s = strings.TrimSpace(s)
-		if s == "" {
-			*d = 0
-			return nil
+	// 整数写的是秒。必须先看 YAML tag：yaml.v3 允许把 !!int 直接解码成字符串，
+	// 否则 "timeout: 3" 会被当成 3ns 的非法字符串。
+	if n.Tag == "!!int" {
+		var i int64
+		if err := n.Decode(&i); err != nil {
+			return fmt.Errorf("第 %d 行：非法的时间格式（示例：5s、500ms）", n.Line)
 		}
-		v, err := time.ParseDuration(s)
-		if err != nil {
-			return fmt.Errorf("非法的时间格式 %q（示例：5s、500ms）", s)
-		}
-		*d = Duration(v)
+		*d = Duration(time.Duration(i) * time.Second)
 		return nil
 	}
-	var i int64
-	if err := n.Decode(&i); err != nil {
-		return fmt.Errorf("非法的时间格式（示例：5s、500ms）")
+	var s string
+	if err := n.Decode(&s); err != nil {
+		return fmt.Errorf("第 %d 行：非法的时间格式（示例：5s、500ms）", n.Line)
 	}
-	*d = Duration(time.Duration(i) * time.Second)
+	s = strings.TrimSpace(s)
+	if s == "" {
+		*d = 0
+		return nil
+	}
+	v, err := time.ParseDuration(s)
+	if err != nil {
+		return fmt.Errorf("第 %d 行：非法的时间格式 %q（示例：5s、500ms）", n.Line, s)
+	}
+	*d = Duration(v)
 	return nil
 }
 
@@ -278,10 +283,9 @@ func EnsureDir() error {
 	if err := os.MkdirAll(dir, dirPerm); err != nil {
 		return fmt.Errorf("创建配置目录 %s 失败：%w", dir, err)
 	}
-	// MkdirAll 不会修正已存在目录的权限，这里尽量收敛。
-	if err := os.Chmod(dir, dirPerm); err != nil {
-		return nil // 只读挂载等场景下不阻断
-	}
+	// MkdirAll 不会修正已存在目录的权限，这里尽量收敛；
+	// 只读挂载等场景下 chmod 会失败，这不影响读取，不阻断。
+	_ = os.Chmod(dir, dirPerm)
 	return nil
 }
 
@@ -393,9 +397,9 @@ func Load(cfgPath string) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("读取配置 %s 失败：%w", cfgPath, err)
 	}
-	cfg := &Config{}
-	if err := yaml.Unmarshal(data, cfg); err != nil {
-		return nil, fmt.Errorf("解析配置 %s 失败：%w", cfgPath, err)
+	cfg, lines, err := decodeStrict(cfgPath, data)
+	if err != nil {
+		return nil, err
 	}
 	if cfg.Jumps == nil {
 		cfg.Jumps = map[string]JumpConfig{}
@@ -403,23 +407,64 @@ func Load(cfgPath string) (*Config, error) {
 	if cfg.Aliases == nil {
 		cfg.Aliases = map[string]AliasConfig{}
 	}
-	for name, j := range cfg.Jumps {
-		if strings.TrimSpace(j.Host) == "" {
-			return nil, fmt.Errorf("配置 %s 的 jumps.%s 缺少 host", cfgPath, name)
-		}
-		if j.Port < 0 || j.Port > 65535 {
-			return nil, fmt.Errorf("配置 %s 的 jumps.%s 端口非法：%d", cfgPath, name, j.Port)
-		}
-	}
-	for name, a := range cfg.Aliases {
-		if strings.TrimSpace(a.Target) == "" {
-			return nil, fmt.Errorf("配置 %s 的 aliases.%s 缺少 target（ECM ID 或 IP）", cfgPath, name)
-		}
-	}
-	if err := cfg.API.validate(); err != nil {
-		return nil, fmt.Errorf("配置 %s：%w", cfgPath, err)
+	if err := cfg.validate(cfgPath, lines); err != nil {
+		return nil, err
 	}
 	return cfg, nil
+}
+
+// validate 校验 config.yaml 的语义。结构层面的问题（字段名、类型、重复键）
+// 已在 decodeStrict 里拦掉；这里检查取值范围与跨字段引用，并尽量带上行号。
+func (c *Config) validate(path string, lines *yamlLineIndex) error {
+	fail := func(line int, format string, args ...any) error {
+		msg := fmt.Sprintf(format, args...)
+		if line > 0 {
+			return fmt.Errorf("配置 %s 第 %d 行：%s", path, line, msg)
+		}
+		return fmt.Errorf("配置 %s：%s", path, msg)
+	}
+
+	for name, j := range c.Jumps {
+		if name == "" {
+			return fail(lines.at("jumps"), "jumps 段存在空名称的跳板机")
+		}
+		if strings.TrimSpace(j.Host) == "" {
+			return fail(lines.at("jumps", name), "jumps.%s 缺少 host（跳板机地址，例如 10.10.0.1）", name)
+		}
+		if j.Port < 0 || j.Port > 65535 {
+			return fail(lines.at("jumps", name, "port"), "jumps.%s 端口非法：%d（应为 1-65535，不写用 22）", name, j.Port)
+		}
+		if j.PasswordEnv != "" && !envNameRe.MatchString(j.PasswordEnv) {
+			return fail(lines.at("jumps", name, "password_env"),
+				"jumps.%s 的 password_env %q 不是合法的环境变量名（只能含字母、数字、下划线，且不能以数字开头）", name, j.PasswordEnv)
+		}
+	}
+	for name, a := range c.Aliases {
+		if name == "" {
+			return fail(lines.at("aliases"), "aliases 段存在空名称的别名")
+		}
+		if strings.TrimSpace(a.Target) == "" {
+			return fail(lines.at("aliases", name), "aliases.%s 缺少 target（ECM ID 或 IP）", name)
+		}
+		if a.Port < 0 || a.Port > 65535 {
+			return fail(lines.at("aliases", name, "port"), "aliases.%s 端口非法：%d（应为 1-65535）", name, a.Port)
+		}
+		if j := normalizeDash(a.Jump); j != "" {
+			if _, ok := c.Jumps[j]; !ok {
+				return fail(lines.at("aliases", name, "jump"), "aliases.%s 的 jump 指向未定义的跳板机 %q", name, j)
+			}
+		}
+	}
+	if p := c.Defaults.Port; p < 0 || p > 65535 {
+		return fail(lines.at("defaults", "port"), "defaults.port 非法：%d（应为 1-65535）", p)
+	}
+	if c.API.Timeout < 0 {
+		return fail(lines.at("api", "timeout"), "api.timeout 不能为负数：%s", time.Duration(c.API.Timeout))
+	}
+	if err := c.API.validate(); err != nil {
+		return fmt.Errorf("配置 %s：%w", path, err)
+	}
+	return nil
 }
 
 // LoadServersInto 解析 servers.csv 并填充到 c.Servers。

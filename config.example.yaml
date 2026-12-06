@@ -1,6 +1,7 @@
 # ssh-ecm 配置示例
 #
 # 用法：复制到 ~/.config/ssh-ecm/config.yaml（或 $SSH_ECM_CONFIG_DIR/config.yaml）后按实际情况修改。
+# 字段名写错、类型不对、重复键、端口越界会在启动时直接报错（带行号），不会再静默忽略。
 # 服务器清单在 servers.csv，与这里分开维护。
 #
 # api 下除 url/token_env/timeout 外都是可选项：
