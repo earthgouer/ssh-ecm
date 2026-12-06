@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bufio"
 	"fmt"
 	"io"
 	"os"
@@ -24,8 +23,9 @@ const sftpShellHelp = "可用命令：\n" +
 	"  lls [-l] [路径]         列出本地目录\n" +
 	"  lcd <目录>              切换本地目录\n" +
 	"  lpwd                    显示本地当前目录\n" +
-	"  get [-r] <远端> [本地]   下载文件/目录（-r 递归）\n" +
-	"  put [-r] <本地> [远端]   上传文件/目录（-r 递归）\n" +
+	"  get [-r] [-c] <远端> [本地]   下载（-r 目录，-c 续传）\n" +
+	"  put [-r] [-c] <本地> [远端]   上传（-r 目录，-c 续传）\n" +
+	"  reget/reput <...>        同上，但总是断点续传\n" +
 	"  mkdir <目录>            创建远端目录（自动建父目录）\n" +
 	"  rmdir <目录>            删除空目录\n" +
 	"  rm [-r] [-f] <路径>...   删除远端文件/目录\n" +
@@ -51,15 +51,19 @@ func newSftpCmd() *cobra.Command {
 
 // sftpShell 是交互式会话的状态：远端/本地当前目录与输出目标。
 type sftpShell struct {
-	c         *sftp.Client
-	home      string // 远端登录目录，供 ~ 展开
-	remoteDir string
-	localDir  string
-	out       io.Writer
-	errOut    io.Writer
+	c          *sftp.Client
+	remoteList dirLister
+	home       string // 远端登录目录，供 ~ 展开
+	remoteDir  string
+	localDir   string
+	out        io.Writer
+	errOut     io.Writer
 }
 
-// runSftpShell 读取命令直到 EOF 或 exit。prompt 为假时按批处理模式静默执行。
+func (s *sftpShell) promptText() string { return "sftp:" + s.remoteDir + "> " }
+
+// runSftpShell 读取命令直到 EOF 或 exit。prompt 为假时按批处理模式静默执行，
+// 适合 printf 'put ...\nexit\n' | ssh-ecm sftp host。
 func runSftpShell(c *sftp.Client, in io.Reader, out, errOut io.Writer, prompt bool) error {
 	wd, err := c.Getwd()
 	if err != nil || strings.TrimSpace(wd) == "" {
@@ -69,38 +73,42 @@ func runSftpShell(c *sftp.Client, in io.Reader, out, errOut io.Writer, prompt bo
 	if err != nil {
 		local = "."
 	}
-	sh := &sftpShell{c: c, home: wd, remoteDir: wd, localDir: local, out: out, errOut: errOut}
+	sh := &sftpShell{c: c, remoteList: c, home: wd, remoteDir: wd, localDir: local, out: out, errOut: errOut}
+
+	reader := newBatchReader(in)
+	if prompt {
+		if f, ok := in.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
+			reader = newRawReader(f, out, sh.complete)
+		} else {
+			prompt = false // 不是真终端就退回批处理，免得往管道里写提示符
+		}
+	}
 	if prompt {
 		fmt.Fprintf(out, "已连接 SFTP，远端目录 %s。输入 help 查看命令，exit 退出。\n", wd)
 	}
 
-	sc := bufio.NewScanner(in)
-	sc.Buffer(make([]byte, 0, 64*1024), 1<<20)
 	var lastErr error
 	for {
-		if prompt {
-			fmt.Fprintf(out, "sftp:%s> ", sh.remoteDir)
-		}
-		if !sc.Scan() {
-			if prompt {
-				fmt.Fprintln(out)
-			}
-			if err := sc.Err(); err != nil {
-				return fmt.Errorf("读取命令失败：%w", err)
-			}
+		line, err := reader.ReadLine(sh.promptText())
+		switch {
+		case err == errInterrupted:
+			continue
+		case err == io.EOF:
 			if !prompt {
 				return lastErr
 			}
 			return nil
+		case err != nil:
+			return fmt.Errorf("读取命令失败：%w", err)
 		}
-		line := strings.TrimSpace(sc.Text())
+		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
-		args, err := splitArgs(line)
-		if err != nil {
-			fmt.Fprintf(errOut, "%v\n", err)
-			lastErr = err
+		args, perr := splitArgs(line)
+		if perr != nil {
+			fmt.Fprintf(errOut, "%v\n", perr)
+			lastErr = perr
 			continue
 		}
 		if len(args) == 0 {
@@ -143,9 +151,13 @@ func (s *sftpShell) exec(args []string) (bool, error) {
 	case "lls":
 		return false, s.lls(rest)
 	case "get":
-		return false, s.get(rest)
+		return false, s.get(rest, false)
 	case "put":
-		return false, s.put(rest)
+		return false, s.put(rest, false)
+	case "reget":
+		return false, s.get(rest, true)
+	case "reput":
+		return false, s.put(rest, true)
 	case "mkdir":
 		return false, s.mkdir(rest)
 	case "rmdir":
@@ -274,13 +286,13 @@ func (s *sftpShell) lls(args []string) error {
 	return nil
 }
 
-func (s *sftpShell) get(args []string) error {
-	flags, pos, err := splitFlags(args, map[string]bool{"-r": true})
+func (s *sftpShell) get(args []string, alwaysResume bool) error {
+	flags, pos, err := splitFlags(args, map[string]bool{"-r": true, "-c": true})
 	if err != nil {
 		return err
 	}
 	if len(pos) < 1 || len(pos) > 2 {
-		return fmt.Errorf("用法：get [-r] <远端> [本地]")
+		return fmt.Errorf("用法：get [-r] [-c] <远端> [本地]")
 	}
 	remote := s.remotePath(pos[0])
 	local := ""
@@ -293,16 +305,16 @@ func (s *sftpShell) get(args []string) error {
 		}
 		local = filepath.Join(s.localDir, base)
 	}
-	return sftpGet(s.c, remote, local, flags["-r"])
+	return sftpGet(s.c, remote, local, flags["-r"], flags["-c"] || alwaysResume)
 }
 
-func (s *sftpShell) put(args []string) error {
-	flags, pos, err := splitFlags(args, map[string]bool{"-r": true})
+func (s *sftpShell) put(args []string, alwaysResume bool) error {
+	flags, pos, err := splitFlags(args, map[string]bool{"-r": true, "-c": true})
 	if err != nil {
 		return err
 	}
 	if len(pos) < 1 || len(pos) > 2 {
-		return fmt.Errorf("用法：put [-r] <本地> [远端]")
+		return fmt.Errorf("用法：put [-r] [-c] <本地> [远端]")
 	}
 	local := s.localPath(pos[0])
 	remote := ""
@@ -311,7 +323,7 @@ func (s *sftpShell) put(args []string) error {
 	} else {
 		remote = path.Join(s.remoteDir, filepath.Base(filepath.Clean(local)))
 	}
-	return sftpPut(s.c, local, remote, flags["-r"])
+	return sftpPut(s.c, local, remote, flags["-r"], flags["-c"] || alwaysResume)
 }
 
 func (s *sftpShell) mkdir(args []string) error {

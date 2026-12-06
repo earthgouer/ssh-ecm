@@ -1,11 +1,39 @@
 # ssh-ecm
 
+[![CI](https://github.com/ecm/ssh-ecm/actions/workflows/ci.yml/badge.svg)](https://github.com/ecm/ssh-ecm/actions/workflows/ci.yml)
+![Go](https://img.shields.io/badge/Go-1.21%2B-00ADD8?logo=go&logoColor=white)
+![Platform](https://img.shields.io/badge/platform-linux%20amd64%20%7C%20arm64-blue)
+![Status](https://img.shields.io/badge/status-%E5%86%85%E9%83%A8%E9%A1%B9%E7%9B%AE-lightgrey)
+
 在麒麟 V10 桌面终端一键 root 登录内网服务器：IP 与 root 密码实时取自 ECM 平台 HTTP API，
 密码不落盘；需要时可经跳板机（本机到跳板机已配置密钥免密）登录。
-支持交互 shell、非交互命令和 SFTP 文件传输（ls/get/put/rm），跳板模式下同样可用。
+支持交互 shell、非交互命令和 SFTP 文件传输，跳板模式下同样可用。
 
 完全自己实现 SSH 协议 + 真 PTY，不依赖 expect / sshpass / 系统 ssh 命令。
 产物是单个静态二进制，无运行时依赖。
+
+## 特性
+
+- **零依赖**：单文件静态二进制，麒麟 / 主流 Linux amd64、arm64 直接运行。
+- **密码不落盘**：token 只从环境变量读，root 密码仅在内存中流转，TOFU 指纹独立存放。
+- **配置严格可诊断**：未知字段直接报错并提示拼写，类型/重复键/端口/超时越界都带行号。
+- **连接链路完整**：直连或跳板、ECM 自动查询、远端 PTY、退出码透传。
+- **SFTP 好用**：ls/get/put/rm，递归、断点续传、实时速率；交互式会话支持 Tab 补全与历史。
+- **可验证**：关键包 100% 单测覆盖，Docker e2e 覆盖直连/跳板/交互/续传。
+
+## 目录
+
+- [特性](#特性)
+- [构建](#构建)
+- [首次运行](#首次运行)
+- [config.yaml](#configyaml)
+- [servers.csv（服务器清单）](#serverscsv服务器清单)
+- [常用命令](#常用命令)
+- [SFTP 文件传输](#sftp-文件传输)
+- [补全](#补全)
+- [开发](#开发)
+- [安全约定](#安全约定)
+- [排障手册](docs/troubleshooting.md) · [架构说明](docs/architecture.md) · [更新日志](CHANGELOG.md)
 
 ## 构建
 
@@ -191,7 +219,9 @@ ssh-ecm ls web1 /var/log                 # 列目录
 ssh-ecm ls -l web1 /var/log              # 长格式（权限/大小/时间）
 ssh-ecm get web1 /var/log/app.log ./     # 下载文件
 ssh-ecm get -r web1 /var/log/app ./logs  # 递归下载目录
+ssh-ecm get -c web1 /var/log/big.log ./  # 断点续传（本地已有部分）
 ssh-ecm put web1 ./app.conf /etc/app.conf
+ssh-ecm put -c web1 ./big.iso /opt/big.iso  # 断点续传（远端已有部分）
 ssh-ecm put -r web1 ./dist /opt/app
 ssh-ecm rm web1 /tmp/a /tmp/b
 ssh-ecm rm -r web1 /tmp/dir
@@ -203,6 +233,8 @@ ssh-ecm rm -r web1 /tmp/dir
 - SFTP 会话始终以 root 身份运行，`-u/--su-user` 不适用（会直接报错）。
 - `get` 不写本地路径时使用远端文件名；`put` 不写远端路径时使用本地文件名。
 - `-r` 用于目录；`rm -f` 忽略不存在的路径。
+- `-c/--resume` 断点续传：按本地/远端已有大小从断点继续；两边一样大时跳过，已有部分比完整文件
+  还大时报错（避免把错误文件悄悄覆盖）。交互式里也可以用 `reget` / `reput`。
 - SFTP 命令不支持 `-i/--info`。
 
 ### 交互式会话
@@ -219,6 +251,10 @@ ssh-ecm sftp web1              # 进入交互式会话，提示符 sftp:/root>
 | `mkdir` / `rmdir` / `rm [-r] [-f]` / `mv` / `chmod` | 远端文件管理 |
 | `help` / `exit` | 帮助、退出 |
 
+行编辑：`Tab` 补全命令与远端/本地路径（多候选时列出并保留公共前缀），`↑/↓` 翻历史，
+`←/→` 移动光标，`Ctrl-A/E` 跳到行首/行尾，`Ctrl-U/K` 删到行首/行尾，`Ctrl-W` 删词，
+`Ctrl-C` 取消当前输入，`Ctrl-D` 在空行时退出。
+
 脚本里可以批处理：`printf 'put ./a /tmp/a\nexit\n' | ssh-ecm sftp web1`
 （非终端不打印提示符，任何一条命令失败都会以非 0 退出）。
 
@@ -234,6 +270,21 @@ source <(ssh-ecm completion bash)   # 加到 ~/.bashrc
 
 `ssh-ecm <TAB>` 会列出 `servers.csv` 的全部别名（备注作为提示），每次按需重新读文件，
 新增机器即时生效。
+
+## 开发
+
+```bash
+make help          # 所有开发目标
+make test          # 单元测试
+make race          # 竞态检测
+make cover-gate    # internal/config 与 internal/progress 必须 100%
+make e2e           # 启动 Docker 测试环境并跑验证集
+make build         # 交叉编译 linux/amd64、linux/arm64
+```
+
+- 目录结构、登录/传输时序、配置三层校验见 [docs/architecture.md](docs/architecture.md)。
+- 常见报错对照表见 [docs/troubleshooting.md](docs/troubleshooting.md)。
+- 开发约定与提交流程见 [CONTRIBUTING.md](CONTRIBUTING.md)，安全问题见 [SECURITY.md](SECURITY.md)。
 
 ## 安全约定
 

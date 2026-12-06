@@ -1,5 +1,7 @@
 dist/
 ssh-ecm-linux-*
+coverage.out
+coverage.html
 
 # testenv 运行时生成物
 testenv/run/

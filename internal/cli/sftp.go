@@ -38,7 +38,7 @@ func newLsCmd() *cobra.Command {
 }
 
 func newGetCmd() *cobra.Command {
-	var recursive bool
+	var recursive, resume bool
 	cmd := &cobra.Command{
 		Use:               "get <目标> <远端路径> [本地路径]",
 		Short:             "从远端下载文件（-r 递归目录）",
@@ -51,16 +51,17 @@ func newGetCmd() *cobra.Command {
 				local = args[2]
 			}
 			return withSFTP(args[0], func(c *sftp.Client) error {
-				return sftpGet(c, remote, local, recursive)
+				return sftpGet(c, remote, local, recursive, resume)
 			})
 		},
 	}
 	cmd.Flags().BoolVarP(&recursive, "recursive", "r", false, "递归下载目录")
+	cmd.Flags().BoolVarP(&resume, "resume", "c", false, "断点续传：从本地已有大小继续")
 	return cmd
 }
 
 func newPutCmd() *cobra.Command {
-	var recursive bool
+	var recursive, resume bool
 	cmd := &cobra.Command{
 		Use:               "put <目标> <本地路径> [远端路径]",
 		Short:             "上传文件到远端（-r 递归目录）",
@@ -73,11 +74,12 @@ func newPutCmd() *cobra.Command {
 				remote = args[2]
 			}
 			return withSFTP(args[0], func(c *sftp.Client) error {
-				return sftpPut(c, local, remote, recursive)
+				return sftpPut(c, local, remote, recursive, resume)
 			})
 		},
 	}
 	cmd.Flags().BoolVarP(&recursive, "recursive", "r", false, "递归上传目录")
+	cmd.Flags().BoolVarP(&resume, "resume", "c", false, "断点续传：从远端已有大小继续")
 	return cmd
 }
 
@@ -176,7 +178,25 @@ func printFileInfo(w io.Writer, info os.FileInfo, long bool) {
 		info.Mode().String(), info.Size(), info.ModTime().Format("2006-01-02 15:04"), name)
 }
 
-func sftpGet(c *sftp.Client, remote, local string, recursive bool) error {
+// resumeOffset 计算断点续传的起点：已有字节与完整文件一致时 done=true 直接跳过；
+// 已有字节比完整文件还大说明对不上，报错而不是静默覆盖。
+func resumeOffset(have, total int64) (offset int64, done bool, err error) {
+	if have < 0 {
+		have = 0
+	}
+	switch {
+	case have == 0:
+		return 0, false, nil
+	case have == total:
+		return 0, true, nil
+	case have > total:
+		return 0, false, fmt.Errorf("已有 %d 字节，比完整文件 %d 字节还大", have, total)
+	default:
+		return have, false, nil
+	}
+}
+
+func sftpGet(c *sftp.Client, remote, local string, recursive, resume bool) error {
 	info, err := c.Stat(remote)
 	if err != nil {
 		return fmt.Errorf("读取远端 %s 失败：%w", remote, err)
@@ -197,16 +217,16 @@ func sftpGet(c *sftp.Client, remote, local string, recursive bool) error {
 		if !recursive {
 			return fmt.Errorf("%s 是目录，下载目录请加 -r", remote)
 		}
-		return getDir(c, cleanRemote, local)
+		return getDir(c, cleanRemote, local, resume)
 	}
 
 	if st, err := os.Stat(local); err == nil && st.IsDir() {
 		local = filepath.Join(local, filepath.Base(filepath.FromSlash(cleanRemote)))
 	}
-	return getFile(c, remote, local, info.Mode().Perm(), info.Size())
+	return getFile(c, remote, local, info.Mode().Perm(), info.Size(), resume)
 }
 
-func getDir(c *sftp.Client, remote, local string) error {
+func getDir(c *sftp.Client, remote, local string, resume bool) error {
 	return walkRemote(c, remote, func(p string, info os.FileInfo) error {
 		rel := strings.TrimPrefix(p, remote)
 		rel = strings.TrimPrefix(rel, "/")
@@ -222,16 +242,39 @@ func getDir(c *sftp.Client, remote, local string) error {
 			}
 			return os.MkdirAll(dst, mode)
 		}
-		return getFile(c, p, dst, info.Mode().Perm(), info.Size())
+		return getFile(c, p, dst, info.Mode().Perm(), info.Size(), resume)
 	})
 }
 
-func getFile(c *sftp.Client, remote, local string, mode os.FileMode, size int64) error {
+func getFile(c *sftp.Client, remote, local string, mode os.FileMode, size int64, resume bool) error {
+	offset := int64(0)
+	if resume {
+		var have int64
+		if st, err := os.Stat(local); err == nil && !st.IsDir() {
+			have = st.Size()
+		}
+		var done bool
+		var err error
+		offset, done, err = resumeOffset(have, size)
+		if err != nil {
+			return fmt.Errorf("续传下载 %s 失败：%w", remote, err)
+		}
+		if done {
+			fmt.Fprintf(os.Stderr, "跳过（本地已完整）：%s\n", local)
+			return nil
+		}
+	}
+
 	r, err := c.Open(remote)
 	if err != nil {
 		return fmt.Errorf("打开远端 %s 失败：%w", remote, err)
 	}
 	defer r.Close()
+	if offset > 0 {
+		if _, err := r.Seek(offset, io.SeekStart); err != nil {
+			return fmt.Errorf("远端 %s 定位到第 %d 字节失败：%w", remote, offset, err)
+		}
+	}
 
 	if dir := filepath.Dir(local); dir != "." {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -241,11 +284,19 @@ func getFile(c *sftp.Client, remote, local string, mode os.FileMode, size int64)
 	if mode == 0 {
 		mode = 0o644
 	}
-	w, err := os.OpenFile(local, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	flags := os.O_CREATE | os.O_WRONLY | os.O_TRUNC
+	if offset > 0 {
+		flags = os.O_WRONLY | os.O_APPEND
+	}
+	w, err := os.OpenFile(local, flags, mode)
 	if err != nil {
 		return fmt.Errorf("创建本地文件 %s 失败：%w", local, err)
 	}
-	m := newMeter("下载 "+remote, size)
+	label := "下载 " + remote
+	if offset > 0 {
+		label = "续传下载 " + remote
+	}
+	m := newMeter(label, size-offset)
 	if _, err := io.Copy(w, io.TeeReader(r, m)); err != nil {
 		m.Abort()
 		w.Close()
@@ -260,7 +311,7 @@ func getFile(c *sftp.Client, remote, local string, mode os.FileMode, size int64)
 	return nil
 }
 
-func sftpPut(c *sftp.Client, local, remote string, recursive bool) error {
+func sftpPut(c *sftp.Client, local, remote string, recursive, resume bool) error {
 	info, err := os.Stat(local)
 	if err != nil {
 		return fmt.Errorf("读取本地 %s 失败：%w", local, err)
@@ -279,16 +330,16 @@ func sftpPut(c *sftp.Client, local, remote string, recursive bool) error {
 		if !recursive {
 			return fmt.Errorf("%s 是目录，上传目录请加 -r", local)
 		}
-		return putDir(c, cleanLocal, remote)
+		return putDir(c, cleanLocal, remote, resume)
 	}
 
 	if st, err := c.Stat(remote); err == nil && st.IsDir() {
 		remote = path.Join(remote, filepath.Base(cleanLocal))
 	}
-	return putFile(c, local, remote, info.Mode().Perm(), info.Size())
+	return putFile(c, local, remote, info.Mode().Perm(), info.Size(), resume)
 }
 
-func putDir(c *sftp.Client, local, remote string) error {
+func putDir(c *sftp.Client, local, remote string, resume bool) error {
 	return filepath.Walk(local, func(p string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
@@ -309,16 +360,39 @@ func putDir(c *sftp.Client, local, remote string) error {
 			_ = c.Chmod(dst, info.Mode().Perm())
 			return nil
 		}
-		return putFile(c, p, dst, info.Mode().Perm(), info.Size())
+		return putFile(c, p, dst, info.Mode().Perm(), info.Size(), resume)
 	})
 }
 
-func putFile(c *sftp.Client, local, remote string, mode os.FileMode, size int64) error {
+func putFile(c *sftp.Client, local, remote string, mode os.FileMode, size int64, resume bool) error {
+	offset := int64(0)
+	if resume {
+		var have int64
+		if st, err := c.Stat(remote); err == nil && !st.IsDir() {
+			have = st.Size()
+		}
+		var done bool
+		var err error
+		offset, done, err = resumeOffset(have, size)
+		if err != nil {
+			return fmt.Errorf("续传上传 %s 失败：%w", remote, err)
+		}
+		if done {
+			fmt.Fprintf(os.Stderr, "跳过（远端已完整）：%s\n", remote)
+			return nil
+		}
+	}
+
 	r, err := os.Open(local)
 	if err != nil {
 		return fmt.Errorf("打开本地 %s 失败：%w", local, err)
 	}
 	defer r.Close()
+	if offset > 0 {
+		if _, err := r.Seek(offset, io.SeekStart); err != nil {
+			return fmt.Errorf("本地 %s 定位到第 %d 字节失败：%w", local, offset, err)
+		}
+	}
 
 	if dir := path.Dir(remote); dir != "." && dir != "/" {
 		if err := c.MkdirAll(dir); err != nil {
@@ -326,11 +400,20 @@ func putFile(c *sftp.Client, local, remote string, mode os.FileMode, size int64)
 		}
 	}
 
-	w, err := c.Create(remote)
+	var w io.WriteCloser
+	if offset > 0 {
+		w, err = c.OpenFile(remote, os.O_WRONLY|os.O_APPEND)
+	} else {
+		w, err = c.Create(remote)
+	}
 	if err != nil {
 		return fmt.Errorf("创建远端文件 %s 失败：%w", remote, err)
 	}
-	m := newMeter("上传 "+local, size)
+	label := "上传 " + local
+	if offset > 0 {
+		label = "续传上传 " + local
+	}
+	m := newMeter(label, size-offset)
 	if _, err := io.Copy(w, io.TeeReader(r, m)); err != nil {
 		m.Abort()
 		w.Close()

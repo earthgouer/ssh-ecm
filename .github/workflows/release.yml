@@ -23,6 +23,12 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Verify before release
+        run: |
+          make vet
+          make test
+          make cover-gate
+
       - name: Build binaries
         env:
           VERSION: ${{ github.ref_name }}

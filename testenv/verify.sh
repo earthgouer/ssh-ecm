@@ -16,7 +16,10 @@ SF_DIR="$(mktemp -d)"
 SF_OUT="$(mktemp -d)"
 SF_BATCH="$(mktemp)"
 SF_INT="$(mktemp)"
-trap 'rm -f "$OUT" "$SF_LOCAL" "$SF_DOWN" "$SF_JUMP" "$SF_BATCH" "$SF_INT"; rm -rf "$SF_DIR" "$SF_OUT"' EXIT
+RES_FULL="$(mktemp)"
+RES_PART="$(mktemp)"
+RES_DOWN="$(mktemp)"
+trap 'rm -f "$OUT" "$SF_LOCAL" "$SF_DOWN" "$SF_JUMP" "$SF_BATCH" "$SF_INT" "$RES_FULL" "$RES_PART" "$RES_DOWN"; rm -rf "$SF_DIR" "$SF_OUT"' EXIT
 
 pass() { PASS=$((PASS + 1)); printf '  PASS  %s\n' "$1"; }
 fail() {
@@ -121,6 +124,42 @@ else
   fail "交互式 get 内容一致"
 fi
 expect_not_out "交互式 rm 已删除远端文件"          "ecm-int.txt"    ssh-ecm ls web1 /tmp
+
+echo "== 断点续传 =="
+head -c 262144 /dev/urandom >"$RES_FULL"
+head -c 100000 "$RES_FULL" >"$RES_PART"
+ssh-ecm rm -f web1 /tmp/ecm-resume.bin >/dev/null 2>&1 || true
+expect_ok   "续传上传：先传半个文件"                ssh-ecm put web1 "$RES_PART" /tmp/ecm-resume.bin
+expect_out  "续传上传：补传并显示续传标识"          "续传上传"       ssh-ecm put -c web1 "$RES_FULL" /tmp/ecm-resume.bin
+expect_ok   "续传后取回校验"                      ssh-ecm get web1 /tmp/ecm-resume.bin "$RES_DOWN"
+if cmp -s "$RES_FULL" "$RES_DOWN"; then
+  pass "续传上传内容一致"
+else
+  printf '续传上传后内容不一致\n' >"$OUT"
+  fail "续传上传内容一致"
+fi
+head -c 100000 "$RES_FULL" >"$RES_DOWN"
+expect_out  "续传下载：补全剩余部分"                "续传下载"       ssh-ecm get -c web1 /tmp/ecm-resume.bin "$RES_DOWN"
+if cmp -s "$RES_FULL" "$RES_DOWN"; then
+  pass "续传下载内容一致"
+else
+  printf '续传下载后内容不一致\n' >"$OUT"
+  fail "续传下载内容一致"
+fi
+expect_out  "已完整时跳过"                        "跳过（本地已完整）" ssh-ecm get -c web1 /tmp/ecm-resume.bin "$RES_DOWN"
+printf 'x' >>"$RES_DOWN"
+expect_fail "本地比远端大应报错"                    ssh-ecm get -c web1 /tmp/ecm-resume.bin "$RES_DOWN"
+expect_fail "远端比本地大应报错"                    ssh-ecm put -c web1 "$RES_PART" /tmp/ecm-resume.bin
+head -c 50000 "$RES_FULL" >"$RES_DOWN"
+printf 'reget /tmp/ecm-resume.bin %s\nexit\n' "$RES_DOWN" >"$SF_BATCH"
+expect_ok   "交互式 reget 续传"                    ssh-ecm sftp web1 <"$SF_BATCH"
+if cmp -s "$RES_FULL" "$RES_DOWN"; then
+  pass "交互式 reget 内容一致"
+else
+  printf '交互式续传内容不一致\n' >"$OUT"
+  fail "交互式 reget 内容一致"
+fi
+ssh-ecm rm -f web1 /tmp/ecm-resume.bin >/dev/null 2>&1 || true
 
 expect_fail "get 目录未加 -r 应报错"              ssh-ecm get web1 /tmp/ecm-verify-dir
 expect_fail "SFTP 命令不支持 -i"                  ssh-ecm ls web1 /tmp -i

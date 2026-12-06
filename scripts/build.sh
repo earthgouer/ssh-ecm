@@ -4,7 +4,9 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-VERSION="${VERSION:-v1.4.0}"
+# 版本优先级：显式 VERSION > git describe > dev；CI 打 tag 时传入 tag 名。
+VERSION="${VERSION:-$(git describe --tags --always --dirty 2>/dev/null || echo dev)}"
+ARCHES="${ARCHES:-amd64 arm64}"
 OUT_DIR="${OUT_DIR:-dist}"
 MODULE="github.com/ecm/ssh-ecm"
 
@@ -12,7 +14,9 @@ mkdir -p "$OUT_DIR"
 
 LDFLAGS="-s -w -X ${MODULE}/internal/cli.Version=${VERSION#v}"
 
-for arch in amd64 arm64; do
+echo ">> version: $VERSION"
+
+for arch in $ARCHES; do
 	echo ">> building linux/${arch} ..."
 	CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" \
 		go build -trimpath -ldflags "${LDFLAGS}" \

@@ -3,15 +3,20 @@ name: CI
 on:
   push:
     branches:
-      - master
       - main
+      - master
   pull_request:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  test:
+  quality:
+    name: 格式 / 静态检查 / 单测 / 覆盖率
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -23,15 +28,26 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Test
-        run: go test ./...
+      - name: gofmt
+        run: make fmt-check
 
       - name: Vet
-        run: go vet ./...
+        run: make vet
+
+      - name: Test (race)
+        run: make race
+
+      - name: Coverage gate
+        run: make cover-gate
 
   build:
+    name: 构建 linux/${{ matrix.arch }}
     runs-on: ubuntu-latest
-    needs: test
+    needs: quality
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -43,11 +59,39 @@ jobs:
           cache: true
 
       - name: Build
+        env:
+          ARCHES: ${{ matrix.arch }}
+          VERSION: ${{ github.ref_name }}
         run: ./scripts/build.sh
 
-      - name: Upload artifacts
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ssh-ecm-linux
-          path: dist/ssh-ecm-linux-*
+          name: ssh-ecm-linux-${{ matrix.arch }}
+          path: dist/ssh-ecm-linux-${{ matrix.arch }}
           if-no-files-found: error
+
+  e2e:
+    name: Docker 端到端验证
+    runs-on: ubuntu-latest
+    needs: quality
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Start test environment
+        run: ./testenv/up.sh
+
+      - name: Verify
+        run: ./testenv/verify.sh
+
+      - name: Stop test environment
+        if: always()
+        run: ./testenv/down.sh
