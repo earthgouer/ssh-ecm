@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-16
+
 ### 新增
 - 配置：`version: 1`、`ssh.keepalive`、`audit.path`、多级跳板 `jumps.*.jump`（含环检测）。
 - 诊断：`config validate [--json]`、`doctor [目标] [--connect]`、`known-hosts list|rm`。
