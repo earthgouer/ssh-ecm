@@ -76,7 +76,7 @@ func TestTailFitWidth(t *testing.T) {
 func TestServerPickerFilter(t *testing.T) {
 	p := &serverPicker{
 		all: []config.ServerEntry{
-			{Alias: "web1", Target: "10.20.30.40", SuUser: "app", Note: "生产 web 前端"},
+			{Alias: "web1", Target: "10.20.30.40", SuUser: "app", Note: "生产 web 前端", Tags: []string{"prod"}},
 			{Alias: "db1", Target: "db-01", Note: "数据库", Tags: []string{"mysql", "prod"}},
 			{Alias: "app01", Target: "app-01", Jump: "bastion", Note: "应用服务器 A"},
 		},
@@ -96,6 +96,12 @@ func TestServerPickerFilter(t *testing.T) {
 		{"bastion", "app01"}, // 命中跳板列
 		{"mysql", "db1"},     // 命中标签
 		{"10.20", "web1"},    // 命中目标
+		{"web 前端", "web1"},   // 多个关键词：都要命中
+		{"prod web", "web1"}, // 跨标签与备注的 AND
+		{"mysql prod", "db1"},
+		{"web mysql", ""},          // 任一关键词不命中即排除
+		{"  WEB   10.20 ", "web1"}, // 多空格/大小写
+		{"web　前端", "web1"},         // 全角空格也视为分隔符
 		{"zzz", ""},
 	}
 	for _, tc := range cases {

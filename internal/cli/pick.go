@@ -6,6 +6,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	xterm "golang.org/x/term"
@@ -16,7 +17,8 @@ import (
 // 交互式选单：
 //
 //	↑/↓ 或 j/k 移动，Home/End 跳首尾，Enter 连接；
-//	/ 进入过滤输入（别名/目标/su/跳板/备注/标签 任意字段包含匹配，大小写不敏感）；
+//	/ 进入过滤输入（别名/目标/su/跳板/备注/标签 任意字段包含匹配，大小写不敏感；
+//	  多个关键词用空格分隔，全部命中才保留）；
 //	q / Esc / Ctrl-C 退出。
 //
 // 实现约定：
@@ -45,12 +47,28 @@ type keyEvent struct {
 	r    rune
 }
 
-const (
-	pickerAliasW  = 14
-	pickerTargetW = 18
-	pickerSuW     = 6
-	pickerJumpW   = 12
-)
+// pickerColumn 描述选择器里的一列。宽度按终端宽度和内容自适应分配。
+type pickerColumn struct {
+	key    string
+	header string
+	min    int
+	value  func(config.ServerEntry) string
+}
+
+// pickerColumns 按展示顺序排列；窄终端下会按 note/tags/jump/su 的顺序依次隐藏。
+var pickerColumns = []pickerColumn{
+	{key: "alias", header: "别名", min: 4, value: func(e config.ServerEntry) string { return e.Alias }},
+	{key: "target", header: "目标", min: 4, value: func(e config.ServerEntry) string { return e.Target }},
+	{key: "su", header: "su", min: 2, value: func(e config.ServerEntry) string {
+		if e.SuUser != "" && !e.NoSu {
+			return e.SuUser
+		}
+		return "-"
+	}},
+	{key: "jump", header: "跳板", min: 4, value: jumpColumn},
+	{key: "tags", header: "标签", min: 4, value: func(e config.ServerEntry) string { return e.TagsText() }},
+	{key: "note", header: "备注", min: 4, value: func(e config.ServerEntry) string { return e.Note }},
+}
 
 type serverPicker struct {
 	all  []config.ServerEntry // 全量列表
@@ -63,6 +81,9 @@ type serverPicker struct {
 	height int
 	cursor int
 	offset int
+
+	cols   []pickerColumn // 当前终端宽度下实际显示的列
+	widths []int          // 各列宽度（与 cols 对齐）
 
 	out *bufio.Writer
 }
@@ -187,16 +208,22 @@ func (p *serverPicker) applyFilter() {
 	p.offset = 0
 }
 
-// match 在多列内容里做大小写不敏感的包含匹配。
+// match 支持空格分隔的多个关键词：每个关键词都要命中任意字段（AND）。
+// 字段包括别名、目标、su、跳板、备注、标签；大小写不敏感，支持中文。
 func (p *serverPicker) match(e config.ServerEntry) bool {
-	if len(p.filter) == 0 {
+	keywords := strings.FieldsFunc(string(p.filter), unicode.IsSpace)
+	if len(keywords) == 0 {
 		return true
 	}
-	needle := strings.ToLower(string(p.filter))
 	haystack := strings.ToLower(strings.Join([]string{
 		e.Alias, e.Target, e.SuUser, jumpColumn(e), e.Note, e.TagsText(),
 	}, " "))
-	return strings.Contains(haystack, needle)
+	for _, kw := range keywords {
+		if !strings.Contains(haystack, strings.ToLower(kw)) {
+			return false
+		}
+	}
+	return true
 }
 
 // readKey 解析一次按键。可打印字符（含中文等多字节字符）以 keyRune 返回。
@@ -270,6 +297,7 @@ func (p *serverPicker) render() {
 	if rows < 3 {
 		rows = 3
 	}
+	p.buildLayout()
 	p.clampWindow(rows)
 
 	// raw mode 下 OPOST/ONLCR 被关闭，本地输出必须显式 \r\n，否则换行后光标留在原列（界面一行比一行右缩）。
@@ -319,13 +347,16 @@ func (p *serverPicker) render() {
 		b.WriteString("\r\n")
 	}
 	if p.filtering {
-		b.WriteString("\033[2m输入关键字过滤（别名/目标/su/跳板/备注/标签）   Enter 连接   Esc 清除   ⌫ 删除\033[0m")
+		hint := "输入关键字过滤（空格分隔多个关键词，全部命中）   Enter 连接   Esc 清除   ⌫ 删除"
+		b.WriteString("\033[2m")
+		b.WriteString(fitWidth(hint, p.width))
+		b.WriteString("\033[0m")
 	} else {
-		b.WriteString("\033[2m↑/↓ 或 j/k 移动   / 过滤   Enter 连接   第 ")
-		b.WriteString(strconv.Itoa(p.cursor + 1))
-		b.WriteString("/")
-		b.WriteString(strconv.Itoa(len(p.list)))
-		b.WriteString(" 台   q 退出\033[0m")
+		hint := "↑/↓ 或 j/k 移动   / 过滤   Enter 连接   第 " +
+			strconv.Itoa(p.cursor+1) + "/" + strconv.Itoa(len(p.list)) + " 台   q 退出"
+		b.WriteString("\033[2m")
+		b.WriteString(fitWidth(hint, p.width))
+		b.WriteString("\033[0m")
 	}
 
 	p.out.WriteString(b.String())
@@ -352,20 +383,99 @@ func (p *serverPicker) clampWindow(rows int) {
 	}
 }
 
-func (p *serverPicker) formatHeader() string {
-	parts := []string{
-		"  ",
-		fitWidth("别名", pickerAliasW), " ",
-		fitWidth("目标", pickerTargetW), " ",
-		fitWidth("su", pickerSuW), " ",
-		fitWidth("跳板", pickerJumpW), " ",
+// buildLayout 根据当前终端宽度和内容决定显示哪些列、各占多宽；总会铺满一行。
+func (p *serverPicker) buildLayout() {
+	cols := append([]pickerColumn(nil), pickerColumns...)
+	for _, drop := range []string{"note", "tags", "jump", "su"} {
+		if p.minTotal(cols) <= p.availableWidth(len(cols)) || len(cols) <= 2 {
+			break
+		}
+		cols = removePickerColumn(cols, drop)
 	}
-	used := 2 + pickerAliasW + 1 + pickerTargetW + 1 + pickerSuW + 1 + pickerJumpW + 1
 
-	if noteWidth := p.width - used; noteWidth >= 8 {
-		parts = append(parts, fitWidth("备注", noteWidth))
+	available := p.availableWidth(len(cols))
+	widths := make([]int, len(cols))
+	total := 0
+	for i, col := range cols {
+		w := displayWidth(col.header)
+		for _, e := range p.all {
+			if vw := displayWidth(col.value(e)); vw > w {
+				w = vw
+			}
+		}
+		if w < col.min {
+			w = col.min
+		}
+		widths[i] = w
+		total += w
 	}
-	return fitWidth(strings.Join(parts, ""), p.width)
+
+	// 内容超过终端时，优先压缩当前最宽的列（不低于最小宽度），尽量保留更多信息。
+	for total > available {
+		best, slack := -1, 0
+		for i, col := range cols {
+			if s := widths[i] - col.min; s > 0 && s >= slack {
+				best, slack = i, s
+			}
+		}
+		if best < 0 {
+			break
+		}
+		widths[best]--
+		total--
+	}
+
+	// 还有富余宽度就全部给备注列（没有备注列就补到最后一列），保证铺满整行。
+	if total < available {
+		target := len(cols) - 1
+		for i, col := range cols {
+			if col.key == "note" {
+				target = i
+				break
+			}
+		}
+		widths[target] += available - total
+	}
+
+	p.cols = cols
+	p.widths = widths
+}
+
+// availableWidth 是除去行首标记与列间空格外可分配给各列的宽度。
+func (p *serverPicker) availableWidth(ncols int) int {
+	if ncols <= 0 {
+		return 0
+	}
+	w := p.width - 2 - (ncols - 1)
+	if w < 0 {
+		return 0
+	}
+	return w
+}
+
+func (p *serverPicker) minTotal(cols []pickerColumn) int {
+	total := 0
+	for _, col := range cols {
+		total += col.min
+	}
+	return total
+}
+
+func removePickerColumn(cols []pickerColumn, key string) []pickerColumn {
+	for i, col := range cols {
+		if col.key == key {
+			return append(cols[:i], cols[i+1:]...)
+		}
+	}
+	return cols
+}
+
+func (p *serverPicker) formatHeader() string {
+	parts := make([]string, len(p.cols))
+	for i, col := range p.cols {
+		parts[i] = fitWidth(col.header, p.widths[i])
+	}
+	return fitWidth("  "+strings.Join(parts, " "), p.width)
 }
 
 func (p *serverPicker) formatRow(i int) string {
@@ -374,32 +484,29 @@ func (p *serverPicker) formatRow(i int) string {
 	if i == p.cursor {
 		prefix = "> "
 	}
-	su := "-"
-	if e.SuUser != "" && !e.NoSu {
-		su = e.SuUser
+	parts := make([]string, len(p.cols))
+	for j, col := range p.cols {
+		parts[j] = fitWidth(col.value(e), p.widths[j])
 	}
-
-	parts := []string{
-		prefix,
-		fitWidth(e.Alias, pickerAliasW), " ",
-		fitWidth(e.Target, pickerTargetW), " ",
-		fitWidth(su, pickerSuW), " ",
-		fitWidth(jumpColumn(e), pickerJumpW), " ",
-	}
-	used := 2 + pickerAliasW + 1 + pickerTargetW + 1 + pickerSuW + 1 + pickerJumpW + 1
-
-	if noteWidth := p.width - used; noteWidth >= 8 {
-		parts = append(parts, fitWidth(entryNote(e), noteWidth))
-	}
-	return fitWidth(strings.Join(parts, ""), p.width)
+	return fitWidth(prefix+strings.Join(parts, " "), p.width)
 }
 
-// terminalSize 取终端尺寸，失败时给一个安全默认值。
+// terminalSize 取终端尺寸；stdout/stdin/stderr 都取不到时再参考 $COLUMNS/$LINES，
+// 最后才退到 100x24，保证伪终端/某些终端模拟器下也能按实际宽度铺满。
 func terminalSize() (int, int) {
-	if w, h, err := xterm.GetSize(int(os.Stdout.Fd())); err == nil && w > 0 && h > 0 {
-		return w, h
+	for _, f := range []*os.File{os.Stdout, os.Stdin, os.Stderr} {
+		if w, h, err := xterm.GetSize(int(f.Fd())); err == nil && w > 0 && h > 0 {
+			return w, h
+		}
 	}
-	return 100, 24
+	w, h := 100, 24
+	if v, err := strconv.Atoi(os.Getenv("COLUMNS")); err == nil && v > 0 {
+		w = v
+	}
+	if v, err := strconv.Atoi(os.Getenv("LINES")); err == nil && v > 0 {
+		h = v
+	}
+	return w, h
 }
 
 // pickServerPlain 是非终端环境的退化形态：打印编号，读一行输入。
